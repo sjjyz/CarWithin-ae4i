@@ -3271,7 +3271,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
     private func loadIdentity() {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        let stagedKey = documents?.appendingPathComponent("IdentityImport/private.x963")
         let importing = ProcessInfo.processInfo.arguments.contains("--import-mfi-identity")
+            || (stagedKey.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
+
         do {
             if importing {
                 identity = try AccessoryIdentityStore.importFromDocuments()
@@ -3286,11 +3290,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
             startButton.isEnabled = true
             statusLabel.text = CWL("可以开始连接")
-            log(CWL("系统：{1} {2} · {3} · 机型标识 {4}", [UIDevice.current.systemName, UIDevice.current.systemVersion,
-                UIDevice.current.model, Self.hardwareIdentifier()]))
         } catch {
             identity = nil
-            statusLabel.text = CWL("尚未导入有效的 MFi 身份"); startButton.isEnabled = false
+            statusLabel.text = CWL("尚未导入有效的 MFi 身份")
+            startButton.isEnabled = false
             log(CWL("请通过 Documents/IdentityImport 导入 certificate.p7b、leaf.cer 和 private.x963。错误：{1}", [String(describing: error.localizedDescription)]))
             if importing { saveIdentityImportResult("failure: \(error.localizedDescription)") }
         }
