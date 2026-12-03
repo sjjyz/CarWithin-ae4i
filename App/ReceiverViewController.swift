@@ -5767,12 +5767,41 @@ extension ReceiverViewController {
                     .action(CWL("BLE 唤醒并启动投屏"), icon: ("bolt.horizontal.circle.fill", .systemBlue)) { [unowned self] in
                         self.startZeehoBleWake(startProjectionWhenReady: true)
                     },
+                    .action(CWL("导出 BLE 唤醒持久日志"), icon: ("square.and.arrow.up", .systemOrange)) { [unowned self] in
+                        self.exportZeehoBleTrace()
+                    },
                     .control(CWL("唤醒后自动启动投屏"), icon: ("play.circle.fill", .systemTeal), self.zeehoWakeAutoStart),
                     .info(CWL("密钥状态"), ZeehoWakeStore.load() == nil ? CWL("未获取") : CWL("已保存")),
                     .note(self.zeehoWakeStatus)
                 ])
             ]
         }
+    }
+
+    private func exportZeehoBleTrace() {
+        let trace = ZeehoBleWakeTrace.read()
+        guard !trace.isEmpty else {
+            alert(CWL("没有 BLE 日志"), CWL("先点一次「BLE 唤醒并启动投屏」，再回来导出。"))
+            return
+        }
+        let stamp = DateFormatter()
+        stamp.dateFormat = "yyyyMMdd-HHmmss"
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ble-wake-trace-\(stamp.string(from: Date())).txt")
+        do {
+            try trace.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            alert(CWL("导出失败"), error.localizedDescription)
+            return
+        }
+        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = view
+        sheet.popoverPresentationController?.sourceRect = CGRect(
+            x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1
+        )
+        var presenter: UIViewController = self
+        while let next = presenter.presentedViewController { presenter = next }
+        presenter.present(sheet, animated: true)
     }
 
     private func presentZeehoWakeCodeImport() {
@@ -6500,7 +6529,9 @@ extension ReceiverViewController {
     fileprivate func exportDiagnosticLog() {
         let header = CWL("CarWithin {1}（{2}）日志", [Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "-",
                                                       Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "-"])
-        let content = header + "\n" + lines.joined(separator: "\n")
+        let content = header
+            + "\n" + lines.joined(separator: "\n")
+            + "\n\n===== BLE 唤醒持久日志 =====\n" + ZeehoBleWakeTrace.read()
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("CarWithin-diagnostics.txt")
         do {
             try content.write(to: url, atomically: true, encoding: .utf8)
@@ -6702,6 +6733,10 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.9（极核专版）"), [
+                    (CWL("问题"), CWL("闪退重启后普通诊断只导出新的内存日志；上一版只把 BLE 持久日志加入一键诊断，用户常用的普通导出仍看不到连接过程")),
+                    (CWL("修改"), CWL("普通诊断和一键诊断都追加 BLE 持久日志；唤醒设置新增「导出 BLE 唤醒持久日志」，无需复现后可独立分享"))
+                ]),
                 changelogSection(CWL("1.5.8（极核专版）"), [
                     (CWL("问题"), CWL("ZEEHOK2 在部分 iOS 缓存状态下不广播可识别名称，BLE 扫描会一直等待；ZEEHOK1 是车辆节点，连接后可进入服务发现但最终闪退")),
                     (CWL("修改"), CWL("若蓝牙预设绑定的是 ZEEHOK2，唤醒时直接用系统缓存 UUID 连接；只有未绑定或系统未恢复时才扫描，并继续拒绝重复外设回调"))
