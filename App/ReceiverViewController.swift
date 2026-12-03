@@ -243,6 +243,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     var mismatchFixAttempted = false
     /// 本次会话是否已自动尝试过 JPEG 回退（只试一次）。
     var didTryJPEGFallback = false
+    /// 仪表明确拒绝新栈（0x80000010）时，本次自动启动只回退旧栈一次。
+    var didTryLegacyFallback = false
     /// “协商通过但迟迟没有首帧”的看门狗（AE3 Pro / AE6 U 这类）。
     var negotiationWatchdog: DispatchWorkItem?
     /// 极核「全系自适应」：当前正在尝试的组合下标（0..<ZeehoAdaptiveCombo.allCases.count）。
@@ -2315,6 +2317,33 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
             return
         }
+        // CFDL29-F200 的新栈固定回 0x80000010。即使当前是固定车型或曾保存错误组合，
+        // 也自动回退旧栈并重启一次，避免要求用户先手动跑测试再点“应用降级”。
+        if message.contains("0x80000010"), !didTryLegacyFallback {
+            didTryLegacyFallback = true
+            zeehoStartMode = .adaptive
+            zeehoDisplayModel = nil
+            zeehoAdaptiveAttemptIndex = ZeehoAdaptiveCombo.legacyH264.rawValue
+            UserDefaults.standard.set(
+                ZeehoAdaptiveCombo.legacyH264.rawValue,
+                forKey: Self.zeehoAdaptiveBestComboKey
+            )
+            if let index = HeadUnitOutput.menuOrder.firstIndex(of: .zeehoAdaptive),
+               outputMode != .zeehoAdaptive {
+                headUnitOutput.selectedSegmentIndex = index
+                headUnitOutputChanged()
+            }
+            zeehoAdaptiveSourceSize = Self.savedTestedSize()
+            log(CWL("仪表拒绝新栈（0x80000010），自动切换到旧栈 H.264 并重试"))
+            stop()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, !self.running else { return }
+                self.restartingAutomatically = true
+                self.toggleReceiver()
+                self.restartingAutomatically = false
+            }
+            return
+        }
         // 全系自适应：协商失败就换下一组，不自动重连也不自动换车型。
         if outputMode == .zeehoAdaptive {
             advanceZeehoAdaptiveCombo()
@@ -3461,6 +3490,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         if !restartingAutomatically {
             networkRestartCount = 0
+            didTryLegacyFallback = false
             if outputMode == .zeehoAdaptive, zeehoTestGroupIndex == nil {
                 zeehoAdaptiveAttemptIndex = savedZeehoAdaptiveComboIndex() ?? 0
             }
@@ -6733,6 +6763,10 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.11（极核专版）"), [
+                    (CWL("问题"), CWL("BLE 与 CarPlay 均已成功，但固定车型或旧设置仍让 10922 先走新栈，收到 0x80000010 后停止；自动切换逻辑又要求预先处于自适应模式")),
+                    (CWL("修改"), CWL("实际收到 0x80000010 时，无论当前车型模式如何都自动切到旧栈 H.264 并重启一次；每次手动启动重置该回退状态"))
+                ]),
                 changelogSection(CWL("1.5.10（极核专版）"), [
                     (CWL("问题"), CWL("持久日志显示 0x5B 已解出并收到第二个 7 字节通知后闪退；Data 接收缓冲 removeFirst 后仍用固定下标/切片解析，可能触发索引失效")),
                     (CWL("修改"), CWL("BLE 接收缓冲改用 [UInt8]，每帧复制为独立数组后再 removeFirst；持久日志记录短通知原文和 0x5C 发送状态"))
