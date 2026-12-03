@@ -6733,6 +6733,10 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.10（极核专版）"), [
+                    (CWL("问题"), CWL("持久日志显示 0x5B 已解出并收到第二个 7 字节通知后闪退；Data 接收缓冲 removeFirst 后仍用固定下标/切片解析，可能触发索引失效")),
+                    (CWL("修改"), CWL("BLE 接收缓冲改用 [UInt8]，每帧复制为独立数组后再 removeFirst；持久日志记录短通知原文和 0x5C 发送状态"))
+                ]),
                 changelogSection(CWL("1.5.9（极核专版）"), [
                     (CWL("问题"), CWL("闪退重启后普通诊断只导出新的内存日志；上一版只把 BLE 持久日志加入一键诊断，用户常用的普通导出仍看不到连接过程")),
                     (CWL("修改"), CWL("普通诊断和一键诊断都追加 BLE 持久日志；唤醒设置新增「导出 BLE 唤醒持久日志」，无需复现后可独立分享"))
@@ -7409,7 +7413,7 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     private var peripheral: CBPeripheral?
     private var writeChar: CBCharacteristic?
     private var notifyChar: CBCharacteristic?
-    private var buffer = Data()
+    private var buffer = [UInt8]()
     private var started = false
     private var finished = false
     private var ready = false
@@ -7591,9 +7595,12 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         if let error { fail("读取通知失败：\(error.localizedDescription)"); return }
         guard let value = characteristic.value else { return }
-        ZeehoBleWakeTrace.append("收到 BLE 通知 \(value.count) 字节")
+        let shortHex = value.count <= 16
+            ? " · " + value.map { String(format: "%02x", $0) }.joined()
+            : ""
+        ZeehoBleWakeTrace.append("收到 BLE 通知 \(value.count) 字节\(shortHex)")
         onLog?("BLE 通知 \(value.count) 字节：" + value.map { String(format: "%02x", $0) }.joined())
-        buffer.append(value)
+        buffer.append(contentsOf: value)
         processFrames()
     }
 
@@ -7607,14 +7614,14 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     private func processFrames() {
         while buffer.count >= 7 {
             guard buffer[0] == 0xAB, buffer[1] == 0xCD else {
-                buffer.removeAll(); return
+                buffer.removeAll(keepingCapacity: true); return
             }
             let length = Int(buffer[3]) | (Int(buffer[4]) << 8)
             let total = 7 + length
             guard buffer.count >= total else { return }
-            let frame = buffer.prefix(total)
+            let frame = Array(buffer.prefix(total))
             let cmd = frame[2]
-            let payload = frame.subdata(in: 5..<(5 + length))
+            let payload = Data(frame[5..<(5 + length)])
             var sum = Int(cmd) + Int(frame[3]) + Int(frame[4])
             for byte in payload { sum += Int(byte) }
             let crc = UInt8(sum & 0xff)
@@ -7640,6 +7647,7 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
             report("0x5B 挑战解出 \(plain.count) 字节")
             guard let peripheral, let writeChar else { fail("BLE 特征未就绪"); return }
             let frame = Self.frame(cmd: 0x5C, payload: plain)
+            report("发送 0x5C（\(plain.count) 字节）")
             peripheral.writeValue(frame, for: writeChar, type: .withResponse)
         case 0x5D:
             ready = true
