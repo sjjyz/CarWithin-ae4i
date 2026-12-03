@@ -5749,6 +5749,12 @@ extension ReceiverViewController {
             }
             return [
                 SettingsSection(footer: CWL("通过极核账号取这台车的 BLE 唤醒密钥（encryptValue/key），再连仪表 BLE 完成 0x5A→0x5D 握手，解锁 10930。唤醒期间保持 BLE 连接；官方 App 必须先退出。"), [
+                    .action(CWL("粘贴 ZH1 唤醒码"), icon: ("doc.on.clipboard.fill", .systemGreen)) { [unowned self] in
+                        self.presentZeehoWakeCodeImport()
+                    },
+                    .action(CWL("粘贴已有 token（免短信）"), icon: ("key.fill", .systemIndigo)) { [unowned self] in
+                        self.presentManualTokenPrompt()
+                    },
                     .action(CWL("登录极核账号 / 获取唤醒密钥"), icon: ("person.crop.circle.badge.checkmark", .systemBlue)) { [unowned self] in
                         self.presentZeehoWakeLogin()
                     },
@@ -5761,6 +5767,77 @@ extension ReceiverViewController {
                 ])
             ]
         }
+    }
+
+    private func presentZeehoWakeCodeImport() {
+        let alert = UIAlertController(
+            title: CWL("粘贴 ZH1 唤醒码"),
+            message: CWL("粘贴以 ZH1: 开头的完整内容；导入后密钥只保存在本机 Keychain。"),
+            preferredStyle: .alert
+        )
+        alert.addTextField { field in
+            field.placeholder = "ZH1:..."
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+        }
+        alert.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
+        alert.addAction(UIAlertAction(title: CWL("导入"), style: .default) { [weak self, weak alert] _ in
+            guard let self else { return }
+            let code = (alert?.textFields?.first?.text ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            do {
+                let material = try ZeehoWakeCode.decode(code)
+                ZeehoWakeStore.save(
+                    token: material.token,
+                    key: material.key,
+                    hmiAddress: material.hmiAddress
+                )
+                self.zeehoWakeStatus.text = CWL("ZH1 导入成功，密钥已保存。")
+                self.reloadVisibleSettings()
+                self.alert(CWL("导入成功"), CWL("现在可以关闭官方 App，再点「BLE 唤醒并启动投屏」。"))
+            } catch {
+                self.alert(CWL("ZH1 导入失败"), error.localizedDescription)
+            }
+        })
+        (settingsNavigation ?? self).present(alert, animated: true)
+    }
+
+    private func presentManualTokenPrompt() {
+        let alert = UIAlertController(
+            title: CWL("粘贴 token"),
+            message: CWL("粘贴极核账号 access_token；仅用于读取车辆和唤醒密钥。"),
+            preferredStyle: .alert
+        )
+        alert.addTextField { field in
+            field.placeholder = "access_token"
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+        }
+        alert.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
+        alert.addAction(UIAlertAction(title: CWL("使用"), style: .default) { [weak self, weak alert] _ in
+            guard let self else { return }
+            let token = (alert?.textFields?.first?.text ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !token.isEmpty else { return }
+            UserDefaults.standard.set(token, forKey: "zeehoManualAccessToken")
+            let userId = UserDefaults.standard.string(forKey: "zeehoLoginUserId") ?? ""
+            self.zeehoWakeStatus.text = CWL("正在用 token 读取车辆…")
+            ZeehoNativeLoginAPI.vehicles(token: token, userId: userId) { result in
+                DispatchQueue.main.async {
+                    switch result {
+                    case .success(let vehicles):
+                        self.presentZeehoVehiclePicker(
+                            vehicles: vehicles,
+                            session: ZeehoNativeLoginAPI.Session(token: token, userId: userId)
+                        )
+                    case .failure(let error):
+                        self.zeehoWakeStatus.text = CWL("读取车辆失败：") + error.localizedDescription
+                        self.alert(CWL("读取车辆失败"), error.localizedDescription)
+                    }
+                }
+            }
+        })
+        (settingsNavigation ?? self).present(alert, animated: true)
     }
 
     private func presentZeehoWakeLogin() {
@@ -6608,6 +6685,10 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.5（极核专版）"), [
+                    (CWL("问题"), CWL("极核短信登录返回成功，但服务端 access_token 为 null；旧入口没有可用的唤醒材料导入按钮")),
+                    (CWL("修改"), CWL("「极核 BLE 唤醒」新增「粘贴 ZH1 唤醒码」和「粘贴已有 token（免短信）」；ZH1 在本机解析并校验 CRC32 后保存到 Keychain"))
+                ]),
                 changelogSection(CWL("1.5.3（极核专版）"), [
                     (CWL("问题"), CWL("车型切换里写死分辨率；画质帧率只显示目标值；设置里车型选择/测试投屏/当前输出重复；关于缺少车辆信息导出")),
                     (CWL("修改"), CWL("车型切换不再写死分辨率，主页只显示仪表实际上报分辨率（未获取时提示）；画质改为实时/选择帧率；删除设置里的车型选择、测试投屏、当前输出；关于新增「导出车辆信息」，可填写实际车型后复制 HUName/分辨率/画质/系统等信息"))
@@ -7072,6 +7153,97 @@ struct ZeehoWakeMaterial {
     let token: Data
     let key: Data
     let hmiAddress: String?
+}
+
+enum ZeehoWakeCodeError: LocalizedError {
+    case invalidPrefix
+    case invalidEncoding
+    case compressedUnsupported
+    case invalidPayload
+    case checksumMismatch
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidPrefix: return CWL("不是 ZH1 唤醒码")
+        case .invalidEncoding: return CWL("ZH1 编码损坏")
+        case .compressedUnsupported: return CWL("暂不支持压缩的 ZH1 码")
+        case .invalidPayload: return CWL("ZH1 内容不完整或格式错误")
+        case .checksumMismatch: return CWL("ZH1 校验码不正确")
+        }
+    }
+}
+
+enum ZeehoWakeCode {
+    static func decode(_ text: String) throws -> ZeehoWakeMaterial {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.hasPrefix("ZH1:") else { throw ZeehoWakeCodeError.invalidPrefix }
+        var encoded = String(clean.dropFirst(4))
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        encoded += String(repeating: "=", count: (4 - encoded.count % 4) % 4)
+        guard let envelopeData = Data(base64Encoded: encoded), envelopeData.count >= 6 else {
+            throw ZeehoWakeCodeError.invalidEncoding
+        }
+        let envelope = [UInt8](envelopeData)
+        guard (envelope[0] & 1) == 0 else { throw ZeehoWakeCodeError.compressedUnsupported }
+        let payload = Array(envelope[1..<(envelope.count - 4)])
+        guard payload.count >= 125 else { throw ZeehoWakeCodeError.invalidPayload }
+
+        let expected = envelope.suffix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        guard crc32(payload) == expected else { throw ZeehoWakeCodeError.checksumMismatch }
+
+        var index = 1
+        guard readVarint(payload, &index) != nil else { throw ZeehoWakeCodeError.invalidPayload }
+        guard let model = readText(payload, &index) else { throw ZeehoWakeCodeError.invalidPayload }
+        guard !model.isEmpty else { throw ZeehoWakeCodeError.invalidPayload }
+        guard index + 6 + 6 + 64 + 32 + 16 <= payload.count else {
+            throw ZeehoWakeCodeError.invalidPayload
+        }
+        index += 6
+        let hmiBytes = payload[index..<(index + 6)]
+        index += 6
+        let token = Data(payload[index..<(index + 64)])
+        index += 64
+        let key = Data(payload[index..<(index + 32)])
+        index += 32
+        index += 16
+        let hmi = hmiBytes.map { String(format: "%02x", $0) }.joined(separator: ":")
+        return ZeehoWakeMaterial(token: token, key: key, hmiAddress: hmi)
+    }
+
+    private static func readVarint(_ bytes: [UInt8], _ index: inout Int) -> UInt64? {
+        var value: UInt64 = 0
+        var shift: UInt64 = 0
+        while index < bytes.count, shift <= 28 {
+            let byte = bytes[index]
+            index += 1
+            value |= UInt64(byte & 0x7f) << shift
+            if (byte & 0x80) == 0 { return value }
+            shift += 7
+        }
+        return nil
+    }
+
+    private static func readText(_ bytes: [UInt8], _ index: inout Int) -> String? {
+        guard index < bytes.count else { return nil }
+        let count = Int(bytes[index])
+        index += 1
+        guard index + count <= bytes.count else { return nil }
+        let value = String(decoding: bytes[index..<(index + count)], as: UTF8.self)
+        index += count
+        return value
+    }
+
+    private static func crc32(_ bytes: [UInt8]) -> UInt32 {
+        var crc = UInt32.max
+        for byte in bytes {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) == 1 ? (crc >> 1) ^ 0xedb88320 : crc >> 1
+            }
+        }
+        return crc ^ UInt32.max
+    }
 }
 
 enum ZeehoWakeStore {
