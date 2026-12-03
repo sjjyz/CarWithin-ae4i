@@ -6763,6 +6763,10 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.12（极核专版）"), [
+                    (CWL("问题"), CWL("首次投屏成功后，从主画面停止再启动只会回连 10922，10711/10710 不再建立；停止 ACK 后立即关闭 socket，仪表保留旧镜像媒体状态")),
+                    (CWL("修改"), CWL("停止时在 0x20590 control:0 后补发 PXC 0x30030 MIRROR_STOP，等待 1 秒让仪表释放媒体会话，再关闭三个反向端口"))
+                ]),
                 changelogSection(CWL("1.5.11（极核专版）"), [
                     (CWL("问题"), CWL("BLE 与 CarPlay 均已成功，但固定车型或旧设置仍让 10922 先走新栈，收到 0x80000010 后停止；自动切换逻辑又要求预先处于自适应模式")),
                     (CWL("修改"), CWL("实际收到 0x80000010 时，无论当前车型模式如何都自动切到旧栈 H.264 并重启一次；每次手动启动重置该回退状态"))

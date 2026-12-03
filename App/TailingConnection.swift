@@ -246,6 +246,11 @@ final class TailingConnection: @unchecked Sendable {
             do {
                 try sendMirrorControl(reverse, start: false, identifier: UInt32.max, timeout: 0.25)
                 log(CWL("极核已发送停止投屏通知"))
+                try? reverse.write(
+                    TailingProtocol.control(0x30030, identifier: UInt32.max),
+                    timeout: 0.25
+                )
+                Thread.sleep(forTimeInterval: 1)
             } catch {
                 log(CWL("极核停止通知发送失败：{1}", [String(describing: error.localizedDescription)]))
             }

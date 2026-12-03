@@ -614,6 +614,13 @@ enum Zeeho62Legacy {
                 do {
                     try sendMirrorControl(reverse, start: false, identifier: UInt32.max, timeout: 0.25)
                     log("极核已发送停止投屏通知")
+                    // PXC 的 MIRROR_STOP 明确结束镜像服务；若只关 socket，部分车机
+                    // 会保留旧的 10711/10710 媒体状态，下一次启动不再回连媒体端口。
+                    try? reverse.write(
+                        TailingProtocol.control(0x30030, identifier: UInt32.max),
+                        timeout: 0.25
+                    )
+                    Thread.sleep(forTimeInterval: 1)
                 } catch {
                     log("极核停止通知发送失败：\(error.localizedDescription)")
                 }
