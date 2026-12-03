@@ -2931,6 +2931,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 let combo: ZeehoAdaptiveCombo = known ? .newH264
                     : (ZeehoAdaptiveCombo.allCases.indices.contains(zeehoAdaptiveAttemptIndex)
                         ? ZeehoAdaptiveCombo.allCases[zeehoAdaptiveAttemptIndex] : .newH264)
+                if !known {
+                    log(CWL("极核自适应组合：{1}", [combo.title]))
+                }
                 config.zeehoProfile = known ? (zeehoEffectiveProfile ?? combo.profile) : combo.profile
                 // 只改本次会话，不写用户设置（见 BD）。
                 ReceiverConfiguration.zeehoJPEGSessionOverride = combo.jpeg
@@ -5672,6 +5675,9 @@ extension ReceiverViewController {
         // 可能和测出来的组合不一致，所以应用时统一切到全系自适应。
         if let index = HeadUnitOutput.menuOrder.firstIndex(of: .zeehoAdaptive) {
             headUnitOutput.selectedSegmentIndex = index
+            // 固定车型会让 known=true 强制新栈；应用测试结果时必须真正切到自适应。
+            zeehoStartMode = .adaptive
+            zeehoDisplayModel = nil
             headUnitOutputChanged()
         }
         zeehoAdaptiveAttemptIndex = recommendation.combo.rawValue
@@ -5759,7 +5765,7 @@ extension ReceiverViewController {
                         self.presentZeehoWakeLogin()
                     },
                     .action(CWL("BLE 唤醒并启动投屏"), icon: ("bolt.horizontal.circle.fill", .systemBlue)) { [unowned self] in
-                        self.startZeehoBleWake()
+                        self.startZeehoBleWake(startProjectionWhenReady: true)
                     },
                     .control(CWL("唤醒后自动启动投屏"), icon: ("play.circle.fill", .systemTeal), self.zeehoWakeAutoStart),
                     .info(CWL("密钥状态"), ZeehoWakeStore.load() == nil ? CWL("未获取") : CWL("已保存")),
@@ -5953,7 +5959,7 @@ extension ReceiverViewController {
         (settingsNavigation ?? self).present(sheet, animated: true)
     }
 
-    private func startZeehoBleWake() {
+    private func startZeehoBleWake(startProjectionWhenReady: Bool = false) {
         guard let material = ZeehoWakeStore.load() else {
             alert(CWL("还没有唤醒密钥"), CWL("先点「登录极核账号 / 获取唤醒密钥」，登录一次即可。"))
             return
@@ -5971,7 +5977,8 @@ extension ReceiverViewController {
             guard let self else { return }
             self.zeehoWakeStatus.text = CWL("BLE 唤醒成功，10930 已解锁；保持连接中。")
             self.log(CWL("极核 BLE 唤醒成功，已解锁 10930"))
-            if self.zeehoWakeAutoStart.isOn, !self.running, !self.waitingForNetwork {
+            if (startProjectionWhenReady || self.zeehoWakeAutoStart.isOn),
+               !self.running, !self.waitingForNetwork {
                 let automatic = self.autoWakeStartPending
                 self.autoWakeStartPending = false
                 if automatic { self.performingAutoStart = true }
@@ -6685,6 +6692,10 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.6（极核专版）"), [
+                    (CWL("问题"), CWL("测试后提示已应用旧栈，但固定 AE4i 模式仍强制新栈，实际 TCP10922 返回 0x80000010；「BLE 唤醒并启动投屏」在自动投屏开关关闭时只唤醒不启动")),
+                    (CWL("修改"), CWL("应用测试推荐时同步切到自适应模式并清除固定车型，启动日志显示实际组合；显式点「BLE 唤醒并启动投屏」时即使自动开关关闭也会在 0x5D 后启动"))
+                ]),
                 changelogSection(CWL("1.5.5（极核专版）"), [
                     (CWL("问题"), CWL("极核短信登录返回成功，但服务端 access_token 为 null；旧入口没有可用的唤醒材料导入按钮")),
                     (CWL("修改"), CWL("「极核 BLE 唤醒」新增「粘贴 ZH1 唤醒码」和「粘贴已有 token（免短信）」；ZH1 在本机解析并校验 CRC32 后保存到 Keychain"))
