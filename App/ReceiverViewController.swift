@@ -6763,6 +6763,10 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.14（极核专版）"), [
+                    (CWL("问题"), CWL("仪表在 App 崩溃、强退或改设置后可能残留上一轮镜像服务；仅在停止时清理，下一次 10711/10710 仍不会回连")),
+                    (CWL("修改"), CWL("每次新 10922 控制连接在 control:1 前先发送 0x30030 MIRROR_STOP，等待 350 ms 清理旧会话，再启动本轮投屏"))
+                ]),
                 changelogSection(CWL("1.5.13（极核专版）"), [
                     (CWL("问题"), CWL("停止时虽然会发送 0x30030，但三个反向 socket 立即 SHUT_RDWR，仪表可能以 RST 结束媒体通道并残留 10711/10710 状态")),
                     (CWL("修改"), CWL("停止时先发送 MIRROR_STOP，再对每个反向 socket 先 SHUT_WR 并等待 0.5 秒，最后才关闭读端"))

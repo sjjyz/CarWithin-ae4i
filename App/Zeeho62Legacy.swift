@@ -780,6 +780,13 @@ enum Zeeho62Legacy {
         }
 
         private func startZeehoMirror(_ socket: TailingSocket) throws {
+            // Clear a stale dashboard mirror service before requesting a new one. This also
+            // recovers sessions left behind by a killed app or a settings-triggered restart.
+            try? socket.write(
+                TailingProtocol.control(0x30030, identifier: 5),
+                timeout: 0.25
+            )
+            Thread.sleep(forTimeInterval: 0.35)
             condition.lock()
             defer { condition.unlock() }
             try checkLocked()

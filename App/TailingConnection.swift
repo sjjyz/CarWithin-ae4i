@@ -447,6 +447,11 @@ final class TailingConnection: @unchecked Sendable {
     }
 
     private func startZeehoMirror(_ socket: TailingSocket) throws {
+        try? socket.write(
+            TailingProtocol.control(0x30030, identifier: 5),
+            timeout: 0.25
+        )
+        Thread.sleep(forTimeInterval: 0.35)
         condition.lock()
         defer { condition.unlock() }
         try checkLocked()
