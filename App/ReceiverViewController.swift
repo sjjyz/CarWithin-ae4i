@@ -3730,7 +3730,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         refreshBrowserAddressLabels()
     }
 
-    private func handleVehicleWiFiPath(_ path: NWPath) {
+    private func handleVehicleWiFiPath(_ path: Network.NWPath) {
         refreshNetworkAddresses()
         guard awaitingVehicleWiFiReset else { return }
         let address = ReceiverConfiguration.wifiIPv4Address()
