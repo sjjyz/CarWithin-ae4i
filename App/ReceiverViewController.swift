@@ -5964,6 +5964,7 @@ extension ReceiverViewController {
             alert(CWL("还没有唤醒密钥"), CWL("先点「登录极核账号 / 获取唤醒密钥」，登录一次即可。"))
             return
         }
+        ZeehoBleWakeTrace.append("===== 启动 BLE 唤醒 · HMI \(material.hmiAddress ?? "-") =====")
         zeehoBleWake?.stop()
         let wake = ZeehoBleWake(token: material.token, key: material.key)
         zeehoBleWake = wake
@@ -6581,6 +6582,7 @@ extension ReceiverViewController {
         """
         let content = head
             + "\n===== 诊断日志 =====\n" + lines.joined(separator: "\n")
+            + "\n\n===== BLE 唤醒持久日志 =====\n" + ZeehoBleWakeTrace.read()
             + "\n\n===== 最近一次协议抓包 =====\n" + traceText
         let stamp = DateFormatter()
         stamp.dateFormat = "yyyyMMdd-HHmmss"
@@ -6692,6 +6694,10 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.7（极核专版）"), [
+                    (CWL("问题"), CWL("AE4i 同时广播 ZEEHOK1/ZEEHOK2；旧扫描在 stopScan 生效前可能同时连接多个候选，服务发现回调后闪退且内存日志丢失")),
+                    (CWL("修改"), CWL("BLE 扫描优先选择 ZEEHOK2，设置短候选窗口并只允许一个外设连接；拒绝旧外设回调；关键步骤实时写入 Documents/ble-wake-trace.log 并加入一键诊断"))
+                ]),
                 changelogSection(CWL("1.5.6（极核专版）"), [
                     (CWL("问题"), CWL("测试后提示已应用旧栈，但固定 AE4i 模式仍强制新栈，实际 TCP10922 返回 0x80000010；「BLE 唤醒并启动投屏」在自动投屏开关关闭时只唤醒不启动")),
                     (CWL("修改"), CWL("应用测试推荐时同步切到自适应模式并清除固定车型，启动日志显示实际组合；显式点「BLE 唤醒并启动投屏」时即使自动开关关闭也会在 0x5D 后启动"))
@@ -7310,6 +7316,38 @@ enum ZeehoWakeStore {
     }
 }
 
+private enum ZeehoBleWakeTrace {
+    private static let lock = NSLock()
+
+    private static var url: URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("ble-wake-trace.log")
+    }
+
+    static func append(_ message: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let url else { return }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let data = Data("[\(stamp)] \(message)\n".utf8)
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+        }
+        guard let handle = try? FileHandle(forWritingTo: url) else { return }
+        defer { try? handle.close() }
+        try? handle.seekToEnd()
+        try? handle.write(contentsOf: data)
+        try? handle.synchronize()
+    }
+
+    static func read() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let url, let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
+        return text
+    }
+}
+
 /// 复刻 OpenCfMoto 的 CFMOTO MotoPlay BLE 唤醒：
 /// 扫描 → 订阅 NOTIFY → 0x5A(encryptValue) → 0x5B 挑战 → AES-256-ECB → 0x5C → 0x5D ACK。
 final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
@@ -7328,6 +7366,10 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     private var finished = false
     private var ready = false
     private var timeout: DispatchWorkItem?
+    private var candidateTimer: DispatchWorkItem?
+    private var candidatePeripheral: CBPeripheral?
+    private var candidateScore = -1
+    private var connecting = false
 
     var onLog: ((String) -> Void)?
     var onReady: (() -> Void)?
@@ -7354,16 +7396,24 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     func stop() {
         finished = true
         timeout?.cancel(); timeout = nil
+        candidateTimer?.cancel(); candidateTimer = nil
         central?.stopScan()
         if let peripheral { central?.cancelPeripheralConnection(peripheral) }
         peripheral = nil
+        candidatePeripheral = nil
+        connecting = false
         writeChar = nil
         notifyChar = nil
     }
 
+    private func report(_ message: String) {
+        ZeehoBleWakeTrace.append(message)
+        onLog?(message)
+    }
+
     private func scan() {
         guard central.state == .poweredOn else { return }
-        onLog?("扫描仪表 BLE（CFDL / CFMOTO / ZEEHO）…")
+        report("扫描仪表 BLE（优先 ZEEHOK2，其次 CFDL / CFMOTO / ZEEHO）…")
         central.stopScan()
         central.scanForPeripherals(withServices: nil,
                                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
@@ -7384,59 +7434,88 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        guard !finished, self.peripheral == nil, !connecting else { return }
         let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
         let upper = name.uppercased()
         let services = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
         let nameHit = ["CFDL", "CFMOTO", "ZEEHO", "GUV"].contains { upper.contains($0) }
         let serviceHit = services.contains(Self.serviceUUID)
         guard nameHit || serviceHit else { return }
+        let score = upper.contains("ZEEHOK2") ? 100 : (upper.contains("HOK2") ? 90 : (nameHit ? 50 : 10))
+        guard score > candidateScore else { return }
+        candidateScore = score
+        candidatePeripheral = peripheral
+        report("发现候选 \(name.isEmpty ? "未命名设备" : name)，RSSI \(RSSI)，优先级 \(score)")
+        if score >= 90 {
+            connectCandidate()
+        } else if candidateTimer == nil {
+            let item = DispatchWorkItem { [weak self] in self?.connectCandidate() }
+            candidateTimer = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: item)
+        }
+    }
+
+    private func connectCandidate() {
+        guard !finished, !connecting, self.peripheral == nil, let candidate = candidatePeripheral else { return }
+        connecting = true
+        candidateTimer?.cancel(); candidateTimer = nil
         central.stopScan()
-        self.peripheral = peripheral
-        peripheral.delegate = self
-        onLog?("找到 \(name.isEmpty ? "未命名设备" : name)，连接中…")
-        central.connect(peripheral, options: nil)
+        self.peripheral = candidate
+        candidate.delegate = self
+        report("开始连接 \(candidate.name ?? "未命名设备")…")
+        central.connect(candidate, options: nil)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        onLog?("已连接，发现服务…")
+        guard self.peripheral === peripheral else {
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
+        connecting = false
+        report("已连接，发现服务…")
         peripheral.discoverServices([Self.serviceUUID])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        connecting = false
         fail("连接失败：\(error?.localizedDescription ?? "未知")")
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        connecting = false
         if ready {
-            onLog?("BLE 已断开；唤醒可能失效，请重新唤醒")
+            report("BLE 已断开；唤醒可能失效，请重新唤醒")
         } else if !finished {
             fail("连接中途断开")
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard self.peripheral === peripheral else { report("忽略其他外设的服务回调"); return }
         if let error { fail("发现服务失败：\(error.localizedDescription)"); return }
         guard let service = peripheral.services?.first(where: { $0.uuid == Self.serviceUUID }) else {
             fail("仪表没有 B354 服务"); return
         }
+        report("发现 B354 服务，继续发现 B356/B357 特征…")
         peripheral.discoverCharacteristics([Self.writeUUID, Self.notifyUUID], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard self.peripheral === peripheral else { report("忽略其他外设的特征回调"); return }
         if let error { fail("发现特征失败：\(error.localizedDescription)"); return }
         for characteristic in service.characteristics ?? [] {
             if characteristic.uuid == Self.writeUUID { writeChar = characteristic }
             if characteristic.uuid == Self.notifyUUID { notifyChar = characteristic }
         }
         guard writeChar != nil, let notifyChar else { fail("缺少 B356/B357 特征"); return }
-        onLog?("写/通知特征就绪，单次写入上限 \(peripheral.maximumWriteValueLength(for: .withResponse)) 字节")
+        report("写/通知特征就绪，单次写入上限 \(peripheral.maximumWriteValueLength(for: .withResponse)) 字节")
         peripheral.setNotifyValue(true, for: notifyChar)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         if let error { fail("订阅通知失败：\(error.localizedDescription)"); return }
         guard characteristic.uuid == Self.notifyUUID, characteristic.isNotifying else { return }
-        onLog?("通知已开启，发送 0x5A 认证包…")
+        report("通知已开启，发送 0x5A 认证包…")
         sendAuth()
     }
 
@@ -7447,6 +7526,7 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         if let error { fail("读取通知失败：\(error.localizedDescription)"); return }
         guard let value = characteristic.value else { return }
+        ZeehoBleWakeTrace.append("收到 BLE 通知 \(value.count) 字节")
         onLog?("BLE 通知 \(value.count) 字节：" + value.map { String(format: "%02x", $0) }.joined())
         buffer.append(value)
         processFrames()
@@ -7455,7 +7535,7 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     private func sendAuth() {
         guard let peripheral, let writeChar else { fail("BLE 特征未就绪"); return }
         let frame = Self.frame(cmd: 0x5A, payload: token)
-        onLog?("发送 0x5A（\(frame.count) 字节）")
+        report("发送 0x5A（\(frame.count) 字节）")
         peripheral.writeValue(frame, for: writeChar, type: .withResponse)
     }
 
@@ -7492,7 +7572,7 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
             guard let plain = Self.aesDecrypt(cipher, key: key) else {
                 fail("0x5B AES 解密失败"); return
             }
-            onLog?("0x5B 挑战解出 \(plain.count) 字节")
+            report("0x5B 挑战解出 \(plain.count) 字节")
             guard let peripheral, let writeChar else { fail("BLE 特征未就绪"); return }
             let frame = Self.frame(cmd: 0x5C, payload: plain)
             peripheral.writeValue(frame, for: writeChar, type: .withResponse)
@@ -7500,10 +7580,10 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
             ready = true
             finished = true
             timeout?.cancel(); timeout = nil
-            onLog?("0x5D ACK：仪表 PXC/10930 已解锁")
+            report("0x5D ACK：仪表 PXC/10930 已解锁")
             onReady?()
         default:
-            onLog?("忽略命令 0x\(String(cmd, radix: 16))")
+            report("忽略命令 0x\(String(cmd, radix: 16))")
         }
     }
 
@@ -7511,9 +7591,11 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
         guard !finished else { return }
         finished = true
         timeout?.cancel(); timeout = nil
+        candidateTimer?.cancel(); candidateTimer = nil
         central?.stopScan()
         if let peripheral { central?.cancelPeripheralConnection(peripheral) }
-        onLog?("失败：\(reason)")
+        connecting = false
+        report("失败：\(reason)")
         onFailure?(reason)
     }
 
