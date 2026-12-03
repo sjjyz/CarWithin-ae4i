@@ -255,7 +255,7 @@ final class TailingConnection: @unchecked Sendable {
                 log(CWL("极核停止通知发送失败：{1}", [String(describing: error.localizedDescription)]))
             }
         }
-        sockets.forEach { $0.close() }
+        sockets.forEach { $0.gracefulClose() }
         condition.lock()
         closeComplete = true
         condition.broadcast()

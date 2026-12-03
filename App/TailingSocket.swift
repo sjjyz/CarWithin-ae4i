@@ -177,6 +177,19 @@ final class TailingSocket: @unchecked Sendable {
         operations.wait()
     }
 
+    /// Send FIN first and leave the receive side open briefly. The dashboard needs to observe
+    /// an orderly peer close before it tears down its reverse media channels.
+    func gracefulClose(grace: TimeInterval = 0.5) {
+        lock.lock()
+        let fd = descriptor
+        lock.unlock()
+        if fd >= 0 {
+            _ = Darwin.shutdown(fd, SHUT_WR)
+            if grace > 0 { Thread.sleep(forTimeInterval: grace) }
+        }
+        close()
+    }
+
     private func duplicate() throws -> Int32 {
         lock.lock()
         defer { lock.unlock() }

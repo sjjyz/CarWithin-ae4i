@@ -625,7 +625,7 @@ enum Zeeho62Legacy {
                     log("极核停止通知发送失败：\(error.localizedDescription)")
                 }
             }
-            sockets.forEach { $0.close() }
+            sockets.forEach { $0.gracefulClose() }
             condition.lock()
             closeComplete = true
             condition.broadcast()
