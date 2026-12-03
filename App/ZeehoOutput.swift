@@ -23,7 +23,7 @@ final class ZeehoOutput {
                frameRate: ZeehoFrameRate = .fps25,
                bitrateOverride: Int? = nil, encodeProfile: ZeehoEncodeProfile = .baseline,
                videoMode: ZeehoVideoMode = .transcode, sourceSize: InstrumentFrameSize? = nil,
-               testPattern: Bool = false, testLabel: String? = nil, intro: Bool = false,
+               testPattern: Bool = false, testLabel: String? = nil, intro: Bool = false, introAudio: Bool = true,
                phone: TailingPhoneInfo, onState: @escaping (String) -> Void,
                onLog: @escaping (String) -> Void, onStats: ((Double, Int) -> Void)? = nil,
                onFrameSent: (() -> Void)? = nil,
@@ -42,7 +42,7 @@ final class ZeehoOutput {
                            sourceSize: sourceSize ?? profile.preferredSize, bitrate: bitrate,
                            prioritizeQuality: profile.prioritizesEncodingQuality,
                            profileLevel: level, encodeProfileName: encodeProfile.title, phone: phone,
-                           testPattern: testPattern, testLabel: testLabel, intro: intro,
+                           testPattern: testPattern, testLabel: testLabel, intro: intro, introAudio: introAudio,
                            onState: onState, onLog: onLog, onStats: onStats,
                            onFrameSent: onFrameSent, onKeyEvent: onKeyEvent,
                            requestKeyframe: requestKeyframe)
@@ -92,6 +92,7 @@ final class ZeehoOutput {
         private let testLabel: String?
         /// 启动开场动画/说明图：先推 boot.mp4 和说明画布，CarPlay 就绪后在同一会话切过去。
         private let intro: Bool
+        private let introAudio: Bool
         private var introSource: ZeehoIntroSource?
         private var introStartedAt = ProcessInfo.processInfo.systemUptime
         private let testCanvas = TestPatternCanvas()
@@ -132,7 +133,7 @@ final class ZeehoOutput {
              videoMode: ZeehoVideoMode, sourceSize: InstrumentFrameSize, bitrate: Int,
              prioritizeQuality: Bool, profileLevel: CFString, encodeProfileName: String,
              phone: TailingPhoneInfo, testPattern: Bool = false,
-             testLabel: String? = nil, intro: Bool = false,
+             testLabel: String? = nil, intro: Bool = false, introAudio: Bool = true,
              onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
              onStats: ((Double, Int) -> Void)?, onFrameSent: (() -> Void)?,
              onKeyEvent: ((ZeehoKeyEvent) -> Void)? = nil,
@@ -150,6 +151,7 @@ final class ZeehoOutput {
             self.testPattern = testPattern
             self.testLabel = testLabel
             self.intro = intro
+            self.introAudio = introAudio
             self.usesRelay = profile == .zeehoSEPlus && videoMode.effective(for: frameRate) == .relay && !testPattern && !intro
             self.connection = TailingConnection(localIP: localAddress, targetIP: targetAddress,
                 profile: profile, phone: phone, onKeyEvent: onKeyEvent, log: onLog)
@@ -184,7 +186,11 @@ final class ZeehoOutput {
                     if intro && !testPattern {
                         introStartedAt = ProcessInfo.processInfo.systemUptime
                         queue.sync { introSource = ZeehoIntroSource(size: size) }
-                        introSource?.startAudio()
+                        if introAudio {
+                            introSource?.startAudio()
+                        } else {
+                            OpeningAnimationSettings.markStarted()
+                        }
                         report("仪表已连接 · \(size)，播放开场动画…")
                     } else {
                         report("仪表已连接 · \(size)，等待 CarPlay 画面…")

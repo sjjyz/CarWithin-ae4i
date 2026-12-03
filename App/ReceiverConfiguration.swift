@@ -16,6 +16,8 @@ struct ReceiverConfiguration {
     var wifiChannel: UInt8 = 36
     var audioEnabled = true
     var browserAudio = false
+    /// Keep the opening animation video independent from CarPlay audio negotiation.
+    var zeehoIntroAudio = true
     var airPlayStreamID: UUID?
     var rightHandDrive = false
     var videoOutputPort: UInt16?

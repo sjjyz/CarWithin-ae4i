@@ -246,11 +246,9 @@ final class TailingConnection: @unchecked Sendable {
             do {
                 try sendMirrorControl(reverse, start: false, identifier: UInt32.max, timeout: 0.25)
                 log(CWL("极核已发送停止投屏通知"))
-                try? reverse.write(
-                    TailingProtocol.control(0x30030, identifier: UInt32.max),
-                    timeout: 0.25
-                )
-                Thread.sleep(forTimeInterval: 1)
+                // AE4i Pro+ answers 0x80000010 (unsupported) to 0x30030. Its useful
+                // mirror stop is 0x20590 {"control":0}; do not inject a command that
+                // can race the next 0x20590 start and be mistaken for a fatal error.
             } catch {
                 log(CWL("极核停止通知发送失败：{1}", [String(describing: error.localizedDescription)]))
             }
@@ -447,11 +445,6 @@ final class TailingConnection: @unchecked Sendable {
     }
 
     private func startZeehoMirror(_ socket: TailingSocket) throws {
-        try? socket.write(
-            TailingProtocol.control(0x30030, identifier: 5),
-            timeout: 0.25
-        )
-        Thread.sleep(forTimeInterval: 0.35)
         condition.lock()
         defer { condition.unlock() }
         try checkLocked()

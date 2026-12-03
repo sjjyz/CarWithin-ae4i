@@ -62,6 +62,8 @@ final class CarPlayAudio {
     private var active = true
     private var playing = false
     private var rejected = 0
+    private var playbackUnavailable = false
+    private var loggedPlaybackUnavailable = false
     private var firstTimestamp: UInt32?
     private var lastTimestamp: UInt32?
     private var buffering = true
@@ -97,6 +99,11 @@ final class CarPlayAudio {
     }
     private func receive(_ wire: Data) {
         guard active else { return }
+        // CarAudio is the virtual loopback created by our own CarPlay accessory.
+        // Once it is the only route, decoded audio cannot be played on the phone.
+        // Drop that stream instead of repeatedly failing AVAudioSession setup.
+        if playbackUnavailable, onBrowserAudio == nil { return }
+        var failureStage = CWL("RTP 解密")
         do {
             let packet = try cipher.receive(wire)
             let arrival = DispatchTime.now().uptimeNanoseconds / 1000
@@ -104,6 +111,7 @@ final class CarPlayAudio {
             packets += 1
             if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
             lastTimestamp = packet.timestamp
+            failureStage = CWL("音频解码")
             guard let buffer = try decoder.decode(packet.samples) else { return }
             if let onBrowserAudio {
                 onBrowserAudio(buffer, browserTimestamp(packet.timestamp, arrival: arrival))
@@ -115,6 +123,7 @@ final class CarPlayAudio {
                 let now = ProcessInfo.processInfo.systemUptime
                 guard now >= retryPlaybackAt else { return }
                 retryPlaybackAt = now + 0.5
+                failureStage = CWL("本机音频路由")
                 #if os(iOS)
                 let session = AVAudioSession.sharedInstance()
                 let needsDuplexCategory = microphone != nil || Self.hasSpeakerOverride
@@ -129,20 +138,14 @@ final class CarPlayAudio {
                     try session.setCategory(category, mode: .default, options: options)
                 }
                 try session.setActive(true)
-                if session.currentRoute.outputs.contains(where: { $0.portType == .carAudio }) {
-                    // In the same-device session CarAudio is our own virtual CarPlay receiver.
-                    // Feeding decoded audio back into that route leaves the physical speaker silent.
-                    if session.category != .playAndRecord {
-                        try session.setCategory(.playAndRecord, mode: .default, options: options.union(.defaultToSpeaker))
+                let routes = session.currentRoute.outputs
+                if !routes.isEmpty && routes.allSatisfy({ $0.portType == .carAudio }) {
+                    playbackUnavailable = true
+                    if !loggedPlaybackUnavailable {
+                        loggedPlaybackUnavailable = true
+                        onLog?(CWL("当前只有 CarPlay 车载虚拟音频路由，无法从本机扬声器或蓝牙回放；保持画面并丢弃这路音频"))
                     }
-                    do {
-                        try session.overrideOutputAudioPort(.speaker)
-                        Self.hasSpeakerOverride = true
-                        onLog?(CWL("本机音频避开 CarPlay 路由，改用 iPhone 扬声器"))
-                    } catch {
-                        Self.deactivateSessionIfIdle()
-                        throw error
-                    }
+                    return
                 }
                 #endif
                 let engine: AVAudioEngine
@@ -193,6 +196,14 @@ final class CarPlayAudio {
             }
 
         } catch {
+            if failureStage == CWL("本机音频路由") {
+                playbackUnavailable = true
+                if !loggedPlaybackUnavailable {
+                    loggedPlaybackUnavailable = true
+                    onLog?(CWL("本机音频路由不可用，保持画面并丢弃这路音频：{1}", [String(describing: error.localizedDescription)]))
+                }
+                return
+            }
             rejected += 1
             if rejected <= 3 { onLog?(CWL("音频数据包被拒绝：{1}", [String(describing: error.localizedDescription)])) }
             if rejected == 3 {

@@ -27,13 +27,14 @@ enum Zeeho62Legacy {
         deinit { stop() }
 
         func start(localAddress: String, targetAddress: String, phone: TailingPhoneInfo, testPattern: Bool = false,
-                   testLabel: String? = nil, intro: Bool = false,
+                   testLabel: String? = nil, intro: Bool = false, introAudio: Bool = true,
                    onState: @escaping (String) -> Void,
                    onLog: @escaping (String) -> Void, onFrameSent: (() -> Void)? = nil,
                    requestKeyframe: @escaping () -> Void) {
             stop()
             let next = Session(queue: queue, localAddress: localAddress, targetAddress: targetAddress, phone: phone,
                                testPattern: testPattern, testLabel: testLabel, intro: intro,
+                               introAudio: introAudio,
                                onState: onState, onLog: onLog, onFrameSent: onFrameSent,
                                requestKeyframe: requestKeyframe)
             session = next
@@ -77,6 +78,7 @@ enum Zeeho62Legacy {
             private let testPattern: Bool
             private let testLabel: String?
             private let intro: Bool
+            private let introAudio: Bool
             private var introSource: ZeehoIntroSource?
             private var introStartedAt = ProcessInfo.processInfo.systemUptime
             private let testCanvas = TestPatternCanvas()
@@ -102,7 +104,7 @@ enum Zeeho62Legacy {
             private var status = ""
 
             init(queue: DispatchQueue, localAddress: String, targetAddress: String, phone: TailingPhoneInfo,
-                 testPattern: Bool = false, testLabel: String? = nil, intro: Bool = false,
+                 testPattern: Bool = false, testLabel: String? = nil, intro: Bool = false, introAudio: Bool = true,
                  onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
                  onFrameSent: (() -> Void)? = nil,
                  requestKeyframe: @escaping () -> Void) {
@@ -110,6 +112,7 @@ enum Zeeho62Legacy {
                 self.testPattern = testPattern
                 self.testLabel = testLabel
                 self.intro = intro
+                self.introAudio = introAudio
                 self.onFrameSent = onFrameSent
                 self.connection = TailingConnection(localIP: localAddress, targetIP: targetAddress,
                     profile: .zeeho62, phone: phone, log: onLog)
@@ -129,7 +132,11 @@ enum Zeeho62Legacy {
                             introSource = ZeehoIntroSource(size: InstrumentFrameSize(
                                 width: connection.outputDimensions.width,
                                 height: connection.outputDimensions.height))
-                            introSource?.startAudio()
+                            if introAudio {
+                                introSource?.startAudio()
+                            } else {
+                                OpeningAnimationSettings.markStarted()
+                            }
                             report("仪表已连接，播放开场动画…")
                         } else {
                             report("仪表已连接，等待 CarPlay 画面…")
@@ -614,13 +621,9 @@ enum Zeeho62Legacy {
                 do {
                     try sendMirrorControl(reverse, start: false, identifier: UInt32.max, timeout: 0.25)
                     log("极核已发送停止投屏通知")
-                    // PXC 的 MIRROR_STOP 明确结束镜像服务；若只关 socket，部分车机
-                    // 会保留旧的 10711/10710 媒体状态，下一次启动不再回连媒体端口。
-                    try? reverse.write(
-                        TailingProtocol.control(0x30030, identifier: UInt32.max),
-                        timeout: 0.25
-                    )
-                    Thread.sleep(forTimeInterval: 1)
+                    // AE4i Pro+ reports 0x30030 as unsupported. The authoritative
+                    // stop request is 0x20590 {"control":0}; the following SHUT_WR
+                    // gives the dashboard an orderly FIN without a racing command.
                 } catch {
                     log("极核停止通知发送失败：\(error.localizedDescription)")
                 }
@@ -780,13 +783,6 @@ enum Zeeho62Legacy {
         }
 
         private func startZeehoMirror(_ socket: TailingSocket) throws {
-            // Clear a stale dashboard mirror service before requesting a new one. This also
-            // recovers sessions left behind by a killed app or a settings-triggered restart.
-            try? socket.write(
-                TailingProtocol.control(0x30030, identifier: 5),
-                timeout: 0.25
-            )
-            Thread.sleep(forTimeInterval: 0.35)
             condition.lock()
             defer { condition.unlock() }
             try checkLocked()

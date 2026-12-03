@@ -43,7 +43,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         var explanation: String {
             switch self {
             case .carWithin: return CWL("声音由当前接收设备播放，例如 iPad 的扬声器。")
-            case .phone: return CWL("用 iPhone 当前的声音输出。想让车机出声，请先配对并选中车机蓝牙。")
+            case .phone: return CWL("CarPlay 画面只投到仪表，声音保留在本机。蓝牙耳机已作为当前输出时会送到耳机；若只有 CarAudio 虚拟路由，则自动静音，不影响画面。")
             case .browser: return CWL("由接收画面的设备播放。画面自动播放后，若网页提示「开启声音」，点一下即可。")
             }
         }
@@ -119,6 +119,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var waitingForNetwork = false
     private var networkRestartCount = 0
     private var localStartupID: UUID?
+    private var awaitingVehicleWiFiReset = false
+    private var vehicleWiFiResetSawDisconnect = false
+    private var vehicleWiFiResetRetryScheduled = false
+    private var vehicleWiFiResetGeneration = UUID()
+    private var carPlayVideoSetupWatchdog: DispatchWorkItem?
+    private var carPlayVideoSetupGeneration = UUID()
     private let aspectRatioControl = ChoiceMenu(items: [CWL("预设比例")] + ReceiverConfiguration.aspectRatios.map(\.title))
     private let resolutionControl = ChoiceMenu(items: ReceiverConfiguration.resolutions.map { "\($0.label)（\($0.width)×\($0.height)）" })
     private let frameRateControl = ChoiceMenu(items: [CWL("自动"), "30 FPS", "60 FPS"])
@@ -1262,8 +1268,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             refreshScreenMenu()
         }
         #endif
-        wifiPathMonitor.pathUpdateHandler = { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshNetworkAddresses() }
+        wifiPathMonitor.pathUpdateHandler = { [weak self] path in
+            DispatchQueue.main.async { self?.handleVehicleWiFiPath(path) }
         }
         wifiPathMonitor.start(queue: DispatchQueue(label: "CarWithin.wifiPath"))
         loadIdentity()
@@ -1298,6 +1304,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         instrumentAutoStartTimer?.invalidate()
         wifiPathMonitor.cancel()
         networkStartupTask?.cancel()
+        carPlayVideoSetupWatchdog?.cancel()
     }
 
     /// Presets are listed on their own settings page; refresh it if it is open.
@@ -2305,6 +2312,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func handleZeehoFailure(_ message: String) {
         // 任何极核失败都先把最近的协议收发落盘，便于事后分析。
         _ = ProtocolTrace.shared.saveOnFailure(CWL("极核失败：") + message)
+        if message.contains(CWL("媒体会话未就绪")) {
+            DispatchQueue.main.async { [weak self] in
+                self?.beginVehicleWiFiResetRecovery(message)
+            }
+            return
+        }
         // 测试投屏：识别阶段失败就换下一组；轮测阶段只记录当前次，由流程推进。
         if zeehoTestRunning {
             switch zeehoTestPhase {
@@ -2359,6 +2372,45 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         mismatchFixAttempted = true
         let sizeText = Self.parseSize(from: message).map { "（仪表上报 \($0)）" } ?? ""
         log(CWL("仪表分辨率与当前车型不匹配{1}，按你选的车型继续，不自动切换。需要的话请在「输出设置 → 车型选择」里手动换型号或选「全系自适应」。", [sizeText]))
+    }
+
+    /// AE4i 在停止后可能保留上一轮 10711/10710 媒体状态。重新关联 Wi‑Fi
+    /// 会让仪表丢弃旧 PXC 流；应用监听断开和恢复，然后自动重试。
+    private func beginVehicleWiFiResetRecovery(_ raw: String) {
+        guard outputMode.zeehoProfile != nil,
+              modeControl.selectedSegmentIndex == 1,
+              !testingCasting, !zeehoTestRunning,
+              !awaitingVehicleWiFiReset else { return }
+        awaitingVehicleWiFiReset = true
+        vehicleWiFiResetSawDisconnect = false
+        vehicleWiFiResetRetryScheduled = false
+        vehicleWiFiResetGeneration = UUID()
+        autoReconnectScheduled = false
+        autoReconnectAttempts = 0
+        autoReconnectSince = nil
+        if running || waitingForNetwork { stop() }
+        let text = CWL("仪表保留了上一轮媒体会话，继续重试不会建立 10711/10710。请到系统设置关闭再打开 Wi‑Fi；重新连上 ZEEHO‑001334 后会自动重试旧栈 H.264。")
+        log(CWL("检测到仪表媒体会话残留，进入 Wi‑Fi 复位恢复：{1}", [raw]))
+        statusLabel.text = text
+        updateZeehoStatus(text)
+        let alert = UIAlertController(title: CWL("需要复位仪表媒体会话"), message: text, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: CWL("等待 Wi‑Fi 复位"), style: .default))
+        alert.addAction(UIAlertAction(title: CWL("取消自动恢复"), style: .cancel) { [weak self] _ in
+            self?.cancelVehicleWiFiResetRecovery(status: CWL("已取消自动恢复。可稍后手动启动投屏。"))
+        })
+        let presenter = settingsNavigation ?? self
+        if presenter.presentedViewController == nil {
+            presenter.present(alert, animated: true)
+        }
+    }
+
+    private func cancelVehicleWiFiResetRecovery(status: String) {
+        awaitingVehicleWiFiReset = false
+        vehicleWiFiResetSawDisconnect = false
+        vehicleWiFiResetRetryScheduled = false
+        vehicleWiFiResetGeneration = UUID()
+        statusLabel.text = status
+        log(status)
     }
 
     /// 从错误文本里解析分辨率，如 “2048×968”。
@@ -2934,6 +2986,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             : followsCarScreen ? (screen.map { CWL("车机屏幕 {1}", [String(describing: $0.title)]) } ?? CWL("尚无车机屏幕，用固定分辨率")) : CWL("固定尺寸")
         log(CWL("画面计划：{1}×{2} @ {3} FPS {4}（{5}{6}）", [String(describing: plan.width), String(describing: plan.height), String(describing: plan.fps), String(describing: plan.codec.displayName), String(describing: source), String(describing: lightLevel > 0 ? CWL("，减轻档 {1}", [String(describing: lightLevel)]) : "")]))
         config.browserAudio = soundOutput == .browser && config.videoOutputPort != nil && outputMode == .browser
+        config.zeehoIntroAudio = !wantsPhoneLocalCarPlayAudio
         if outputMode == .airPlay, config.videoOutputPort != nil { config.airPlayStreamID = UUID() }
         if let profile = zeehoEffectiveProfile {
             if let testIndex = zeehoTestGroupIndex, ZeehoAdaptiveCombo.allCases.indices.contains(testIndex) {
@@ -3465,6 +3518,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             stop()
             return
         }
+        if awaitingVehicleWiFiReset {
+            cancelVehicleWiFiResetRecovery(status: CWL("已改为手动启动"))
+        }
         // 组合测试的组间空档里用户点了启动：这是想停下测试，不是要起一个正常会话。
         if zeehoTestRunning, zeehoTestGroupIndex == nil {
             cancelZeehoComboTest()
@@ -3569,7 +3625,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
             var config = ReceiverConfiguration(name: nameField.text ?? "CarWithin", address: address,
                 ssid: ssidField.text ?? "", password: password, wifiChannel: channel,
-                audioEnabled: soundOutput != .phone,
+                // iOS 16 needs the CarPlay audio capability during negotiation even
+                // when sound should stay on the phone. CarPlayAudio now drops audio
+                // on CarAudio instead of trying an invalid speaker override.
+                audioEnabled: true,
                 videoOutputPort: outputPort, secureVideoOutputPort: httpsPort,
                 deviceID: ReceiverConfiguration.persistentDeviceID())
             if !restartingAutomatically { autoRestarts = 0; lightLevel = 0; reportedScreen = nil; primaryViewer = nil }
@@ -3671,6 +3730,52 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         refreshBrowserAddressLabels()
     }
 
+    private func handleVehicleWiFiPath(_ path: NWPath) {
+        refreshNetworkAddresses()
+        guard awaitingVehicleWiFiReset else { return }
+        let address = ReceiverConfiguration.wifiIPv4Address()
+        if path.status != .satisfied || address == nil {
+            if !vehicleWiFiResetSawDisconnect {
+                vehicleWiFiResetSawDisconnect = true
+                statusLabel.text = CWL("Wi-Fi 已断开。请重新打开 Wi‑Fi 并等待再次加入 ZEEHO…")
+                log(CWL("仪表媒体会话复位：已检测到 Wi‑Fi 断开，等待重新关联"))
+            }
+            return
+        }
+        guard vehicleWiFiResetSawDisconnect, !vehicleWiFiResetRetryScheduled, let address else { return }
+        vehicleWiFiResetRetryScheduled = true
+        let generation = vehicleWiFiResetGeneration
+        statusLabel.text = CWL("Wi‑Fi 已恢复（{1}），正在等待地址稳定后自动重试…", [address])
+        log(CWL("仪表媒体会话复位：Wi‑Fi 已恢复为 {1}，1.5 秒后自动重试旧栈 H.264", [address]))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, self.awaitingVehicleWiFiReset,
+                  self.vehicleWiFiResetGeneration == generation,
+                  self.vehicleWiFiResetSawDisconnect,
+                  self.localCarPlayAddress != nil else {
+                self?.vehicleWiFiResetRetryScheduled = false
+                return
+            }
+            self.awaitingVehicleWiFiReset = false
+            self.vehicleWiFiResetRetryScheduled = false
+            self.vehicleWiFiResetGeneration = UUID()
+            if self.outputMode == .zeehoAdaptive {
+                self.zeehoAdaptiveAttemptIndex = ZeehoAdaptiveCombo.legacyH264.rawValue
+                UserDefaults.standard.set(
+                    ZeehoAdaptiveCombo.legacyH264.rawValue,
+                    forKey: Self.zeehoAdaptiveBestComboKey
+                )
+            }
+            if ZeehoWakeStore.load() != nil {
+                self.autoWakeStartPending = true
+                self.startZeehoBleWake(startProjectionWhenReady: true)
+            } else {
+                self.restartingAutomatically = true
+                self.toggleReceiver()
+                self.restartingAutomatically = false
+            }
+        }
+    }
+
     private func waitForLocalNetwork(waitingForVehicle: Bool) {
         waitingForNetwork = true
         modeControl.isEnabled = false
@@ -3733,6 +3838,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func stop(keepVehicleNavigation: Bool = false) {
         testingCasting = false
         testPatternMode = false
+        cancelCarPlayVideoSetupWatchdog()
         // 正在某一组测试时被外部停止（用户点「停止测试投屏」、进后台等）：整个组合测试到此为止。
         // 组与组之间的 stop() 会先把 zeehoTestGroupIndex 置空，不会误伤。
         if zeehoTestRunning, zeehoTestGroupIndex != nil {
@@ -3814,6 +3920,36 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         startupHintTask = task
         DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: task)
     }
+
+    private var wantsPhoneLocalCarPlayAudio: Bool {
+        modeControl.selectedSegmentIndex == 1 && soundOutput == .phone
+    }
+
+    private func scheduleCarPlayVideoSetupWatchdog() {
+        guard running, wantsPhoneLocalCarPlayAudio else { return }
+        carPlayVideoSetupWatchdog?.cancel()
+        let generation = UUID()
+        carPlayVideoSetupGeneration = generation
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, self.running, self.wantsPhoneLocalCarPlayAudio,
+                  self.carPlayVideoSetupGeneration == generation,
+                  !self.displayedVideo, !self.outputConnected else { return }
+            let text = CWL("CarPlay 纯画面启动超时：10 秒内没有建立视频媒体流，已停止本轮。请保持蓝牙耳机或本机音频路由稳定后重试。")
+            self.log(text)
+            _ = ProtocolTrace.shared.saveOnFailure(text)
+            self.updateZeehoStatus(text)
+            self.stop()
+        }
+        carPlayVideoSetupWatchdog = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: task)
+    }
+
+    private func cancelCarPlayVideoSetupWatchdog() {
+        carPlayVideoSetupWatchdog?.cancel()
+        carPlayVideoSetupWatchdog = nil
+        carPlayVideoSetupGeneration = UUID()
+    }
+
     private func instrumentAutoStartEndpoint() -> (local: String, target: String, key: String)? {
         guard outputMode.cfmoto, let local = ReceiverConfiguration.wifiIPv4Address() else { return nil }
         let typed = cfmotoAddressField.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -4133,6 +4269,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if !logView.text.isEmpty { logView.scrollRangeToVisible(NSRange(location: logView.text.utf16.count - 1, length: 1)) }
         }
         LocalDiagnosticLog.append("\(timestamp)  \(message)")
+        if message.contains(CWL("CarPlay 控制连接已建立")) {
+            scheduleCarPlayVideoSetupWatchdog()
+        } else if message.contains(CWL("SETUP 字段：streams")) || message.contains(CWL("收到 CarPlay 首帧")) {
+            cancelCarPlayVideoSetupWatchdog()
+        }
         if message.contains(CWL("媒体协商完成")), zeehoTestGroupIndex == nil, !zeehoTestRunning { scheduleNegotiationWatchdog() }
         detectMeterInfo(message)
         if let range = message.range(of: CWL("极核连接失败（原始）：")) {
@@ -4917,7 +5058,7 @@ extension ReceiverViewController {
                     ? CWL("更改在下次启动 CarPlay 时生效。使用 Wi-Fi 伴音时，通话和 Siri 留在 iPhone。")
                     : CWL("打开局域网接收页后可使用 Wi-Fi 伴音。更改在下次启动 CarPlay 时生效。")
             } else {
-                footer = CWL("仪表没有扬声器时建议选「随画面传输（Wi-Fi）」。默认值按 iOS 版本：iOS 17 及以上「由 iPhone 输出」，iOS 16 及以下「随画面传输（Wi-Fi）」——老系统在「由 iPhone 输出」时会在媒体协商阶段断开投屏。手动选择后会一直保留。更改在下次启动 CarPlay 时生效。")
+                footer = CWL("「由 iPhone 输出」现在用于 CarPlay 纯视频：仍保留 iOS 16 所需的音频协商，但声音只尝试本机扬声器或蓝牙耳机；CarAudio 虚拟路由会自动丢弃音频。其他应用的声音是否走蓝牙仍由 iOS 当前路由决定。更改在下次启动 CarPlay 时生效。")
             }
             return [
                 SettingsSection(footer: footer, rows),
@@ -6763,6 +6904,11 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.15（极核专版）"), [
+                    (CWL("问题"), CWL("AE4i 把 0x30030 明确回为不支持；启动前发送它会增加延迟并可能把 0x80000010 误判为本轮启动失败。停止后仪表仍可能保留 10711/10710，旧版本只在同一条已失效连接上反复重试")),
+                    (CWL("修改"), CWL("保留 1.5.13 的 FIN 半关闭；删除启动前和停止时的 0x30030；检测到“媒体会话未就绪”后停止无效重试，提示关闭再打开 Wi‑Fi，并在重新关联后自动 BLE 唤醒、切回旧栈 H.264 重试")),
+                    (CWL("声音"), CWL("“由 iPhone 输出”改为保留 CarPlay 音频协商但只在本机可用的扬声器或蓝牙 A2DP 播放；仅有 CarAudio 时丢弃音频且不影响画面，不再触发 OSStatus -50。开场动画声音在纯本机音频模式下关闭，并增加 10 秒 CarPlay 视频媒体建立看门狗"))
+                ]),
                 changelogSection(CWL("1.5.14（极核专版）"), [
                     (CWL("问题"), CWL("仪表在 App 崩溃、强退或改设置后可能残留上一轮镜像服务；仅在停止时清理，下一次 10711/10710 仍不会回连")),
                     (CWL("修改"), CWL("每次新 10922 控制连接在 control:1 前先发送 0x30030 MIRROR_STOP，等待 350 ms 清理旧会话，再启动本轮投屏"))
