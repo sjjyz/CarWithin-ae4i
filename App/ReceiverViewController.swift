@@ -5966,7 +5966,15 @@ extension ReceiverViewController {
         }
         ZeehoBleWakeTrace.append("===== 启动 BLE 唤醒 · HMI \(material.hmiAddress ?? "-") =====")
         zeehoBleWake?.stop()
-        let wake = ZeehoBleWake(token: material.token, key: material.key)
+        let snapshot = VehicleAutoStartManager.shared.snapshot
+        let boundName = (snapshot.boundBLEName ?? "").uppercased()
+        let preferredIdentifier = boundName.contains("ZEEHOK2") || boundName.contains("HOK2")
+            ? snapshot.boundBLEUUID : nil
+        let wake = ZeehoBleWake(
+            token: material.token,
+            key: material.key,
+            preferredIdentifier: preferredIdentifier
+        )
         zeehoBleWake = wake
         zeehoWakeStatus.text = CWL("正在扫描仪表 BLE…")
         wake.onLog = { [weak self] message in
@@ -6694,6 +6702,10 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.8（极核专版）"), [
+                    (CWL("问题"), CWL("ZEEHOK2 在部分 iOS 缓存状态下不广播可识别名称，BLE 扫描会一直等待；ZEEHOK1 是车辆节点，连接后可进入服务发现但最终闪退")),
+                    (CWL("修改"), CWL("若蓝牙预设绑定的是 ZEEHOK2，唤醒时直接用系统缓存 UUID 连接；只有未绑定或系统未恢复时才扫描，并继续拒绝重复外设回调"))
+                ]),
                 changelogSection(CWL("1.5.7（极核专版）"), [
                     (CWL("问题"), CWL("AE4i 同时广播 ZEEHOK1/ZEEHOK2；旧扫描在 stopScan 生效前可能同时连接多个候选，服务发现回调后闪退且内存日志丢失")),
                     (CWL("修改"), CWL("BLE 扫描优先选择 ZEEHOK2，设置短候选窗口并只允许一个外设连接；拒绝旧外设回调；关键步骤实时写入 Documents/ble-wake-trace.log 并加入一键诊断"))
@@ -7357,6 +7369,7 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
 
     private let token: Data
     private let key: Data
+    private let preferredIdentifier: UUID?
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
     private var writeChar: CBCharacteristic?
@@ -7375,9 +7388,10 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     var onReady: (() -> Void)?
     var onFailure: ((String) -> Void)?
 
-    init(token: Data, key: Data) {
+    init(token: Data, key: Data, preferredIdentifier: UUID? = nil) {
         self.token = token
         self.key = key
+        self.preferredIdentifier = preferredIdentifier
         super.init()
         central = CBCentralManager(delegate: self, queue: .main)
     }
@@ -7390,7 +7404,7 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
         }
         timeout = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 25, execute: item)
-        if central.state == .poweredOn { scan() }
+        if central.state == .poweredOn { connectPreferredOrScan() }
     }
 
     func stop() {
@@ -7419,10 +7433,26 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
                                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
     }
 
+    private func connectPreferredOrScan() {
+        guard let preferredIdentifier else {
+            scan()
+            return
+        }
+        if let known = central.retrievePeripherals(withIdentifiers: [preferredIdentifier]).first {
+            report("使用已绑定 ZEEHOK2 的 UUID 直接连接…")
+            candidateScore = 100
+            candidatePeripheral = known
+            connectCandidate()
+        } else {
+            report("已绑定 ZEEHOK2 暂未由系统恢复，转为扫描…")
+            scan()
+        }
+    }
+
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {
         case .poweredOn:
-            if started { scan() }
+            if started { connectPreferredOrScan() }
         case .poweredOff:
             fail("蓝牙未打开")
         case .unauthorized:
