@@ -489,11 +489,15 @@ enum Zeeho62Legacy {
                 log(CWL("极核 10930 已在发现阶段验真，跳过二次探测"))
             } else {
                 announcement = try tracked(TailingSocket.create())
-                try announcement.connect(localIP: localIP, remoteIP: targetIP, port: ports.announcement)
                 var probeAttempt = 0
                 while true {
                     probeAttempt += 1
                     do {
+                        announcement.close()
+                        announcement = try tracked(TailingSocket.create())
+                        try announcement.connect(localIP: localIP,
+                                                 remoteIP: targetIP,
+                                                 port: ports.announcement)
                         try announcement.write(TailingProtocol.control(0x70000010, payload: TailingProtocol.json([
                             "phoneType": "iOS", "packageName": phone.package
                         ])))
@@ -504,14 +508,14 @@ enum Zeeho62Legacy {
                         }
                         break
                     } catch {
-                        // 与春风一致：探测最多试 4 次（仪表刚打开投屏页时可能还没就绪）。
-                        guard probeAttempt < 4 else { throw error }
-                        log(CWL("投屏探测未成功（第 {1} 次），重试", [String(describing: probeAttempt)]))
-                        Thread.sleep(forTimeInterval: 0.5)
-                        // 写失败时 10930 已经被仪表关掉，必须在新的 socket 上重试。
                         announcement.close()
-                        announcement = try tracked(TailingSocket.create())
-                        try announcement.connect(localIP: localIP, remoteIP: targetIP, port: ports.announcement)
+                        guard probeAttempt < 10 else { throw error }
+                        let delay = min(2.0, 0.5 + Double(probeAttempt - 1) * 0.5)
+                        log(CWL("10930 尚未开放（第 {1} 次），{2} 秒后自动重试", [
+                            String(describing: probeAttempt), String(format: "%.1f", delay)
+                        ]))
+                        Thread.sleep(forTimeInterval: delay)
+                        try checkHealth()
                     }
                 }
             }

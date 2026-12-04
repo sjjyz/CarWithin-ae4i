@@ -21,6 +21,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let antBMS = ANTBMSController()
     private let bluetooth = BLEBootstrap()
     private let sameDevice = SameDeviceProbe()
+    private let zeehoBLENodeMonitor = ZeehoBLENodeMonitor()
     private let transportProbe = DirectAccessoryTransport()
     private let controlBrowser = CarPlayControlBrowser()
     private let receiverBrowser = TDSCarKitReceiverBrowser()
@@ -711,6 +712,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private static let authorURL = URL(string: "https://v.douyin.com/x64M2NbYj0A/")!
     private var lines: [String] = []
     private var launchedTransportTest = false
+    private var zeehoBLENodes: [ZeehoBLENodeMonitor.Node] = []
+    private var zeehoProximityWakeTimer: Timer?
+    private var zeehoProximityWakeInFlight = false
+    private var zeehoProjectionRequestedWhileWaking = false
+    private var zeeho10930Unlocked = false
+    private var zeeho10930UnlockedAt: Date?
+    private var zeehoStaleSessionRebuild: DispatchWorkItem?
+    private var zeehoStaleSessionRebuildAttempted = false
+    private var zeehoStaleSessionRebuildScheduled = false
+    private var zeehoDelayedRestart: DispatchWorkItem?
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
@@ -724,6 +735,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        zeehoBLENodeMonitor.start()
+        ensureZeehoProximityWakeTimer()
         if !running { modeChanged() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             self?.checkForUpdates(manual: false)
@@ -1282,6 +1295,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             onStart: { [weak self] reason in self?.handleAutoStart(reason: reason) },
             onStop: { [weak self] reason in self?.handleAutoStop(reason: reason) })
         AutoStartPolicy.shared.setReadinessCheck { [weak self] in self?.autoStartReadiness ?? false }
+        zeehoBLENodeMonitor.onUpdate = { [weak self] nodes in
+            self?.zeehoBLENodes = nodes
+            self?.refreshOverview()
+        }
+        if !UserDefaults.standard.bool(forKey: "didEnableZeehoAutoUnlock1517") {
+            UserDefaults.standard.set(true, forKey: "didEnableZeehoAutoUnlock1517")
+            UserDefaults.standard.set(true, forKey: "zeehoWakeAutoStart")
+        }
         zeehoWakeAutoStart.isOn = UserDefaults.standard.bool(forKey: "zeehoWakeAutoStart")
         zeehoWakeAutoStart.addTarget(self, action: #selector(zeehoWakeAutoChanged), for: .valueChanged)
         updateCurrentWiFiName()
@@ -1307,6 +1328,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     deinit {
         instrumentAutoStartTimer?.invalidate()
+        zeehoProximityWakeTimer?.invalidate()
+        zeehoStaleSessionRebuild?.cancel()
+        zeehoBLENodeMonitor.stop()
         wifiPathMonitor.cancel()
         networkStartupTask?.cancel()
         carPlayVideoSetupWatchdog?.cancel()
@@ -1632,6 +1656,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             value.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             overviewCard.addArrangedSubview(overviewRow(nameLabel: keyLabel, value: value))
         }
+        overviewBluetoothValue.numberOfLines = 2
+        overviewBluetoothValue.lineBreakMode = .byWordWrapping
+        overviewBluetoothValue.minimumScaleFactor = 0.8
 
         overviewAutoStartButton.configuration = .plain()
         overviewAutoStartButton.configuration?.baseForegroundColor = .secondaryLabel
@@ -1906,6 +1933,24 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         modeControl.selectedSegmentIndex != 2
     }
 
+    private func zeehoNodeStatus(role: String,
+                                 snapshot: VehicleAutoStartManager.Snapshot)
+        -> (text: String, connected: Bool, seen: Bool) {
+        if let node = zeehoBLENodes.first(where: { $0.name.uppercased().contains(role) }) {
+            let signal = node.rssi.map { " \($0) dBm" } ?? ""
+            return (node.connected ? CWL("已连接") + signal : CWL("已发现") + signal,
+                    node.connected, true)
+        }
+        let boundName = (snapshot.boundBLEName ?? snapshot.boundClassicName ?? "").uppercased()
+        if boundName.contains(role), snapshot.bleConnected || snapshot.classicConnected {
+            return (CWL("已连接 · 预设"), true, true)
+        }
+        if boundName.contains(role) {
+            return (CWL("未发现 · 预设"), false, false)
+        }
+        return (CWL("未发现"), false, false)
+    }
+
     private func refreshOverview() {
         guard Thread.isMainThread else { DispatchQueue.main.async { [weak self] in self?.refreshOverview() }; return }
         guard showsUnifiedHome else { overviewContainer.isHidden = true; return }
@@ -1938,18 +1983,23 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             let profile = selectedZeehoAE4iEncodeProfile.title
             overviewQualityValue.text = "\(fpsText) · \(bitrate) · \(codec) · \(profile)"
             overviewWiFiKeyLabel.text = CWL("仪表WiFi")
-            overviewBluetoothKeyLabel.text = CWL("仪表蓝牙")
+            overviewBluetoothKeyLabel.text = CWL("K1 / K2")
             let ssid = WiFiPresetStore.selected()?.ssid ?? ssidField.text ?? ""
             overviewWiFiValue.text = ssid.isEmpty
                 ? CWL("未选择预设")
                 : "\(ssid) · \(wifiConnected ? CWL("已连接") : CWL("未连接"))"
             overviewWiFiValue.textColor = wifiConnected ? .systemGreen : .systemRed
             let snapshot = VehicleAutoStartManager.shared.snapshot
-            let bluetoothName = snapshot.boundBLEName ?? snapshot.boundClassicName
-            let bluetoothConnected = snapshot.bleConnected || snapshot.classicConnected
-            overviewBluetoothValue.text = (bluetoothName ?? CWL("未绑定"))
-                + (bluetoothName == nil ? "" : " · " + (bluetoothConnected ? CWL("已连接") : CWL("未连接")))
-            overviewBluetoothValue.textColor = bluetoothConnected ? .systemGreen : .systemRed
+            let k2 = zeehoNodeStatus(role: "K2", snapshot: snapshot)
+            let k1 = zeehoNodeStatus(role: "K1", snapshot: snapshot)
+            overviewBluetoothValue.text = "K2 主 · \(k2.text)\nK1 备 · \(k1.text)"
+            if k1.connected || k2.connected {
+                overviewBluetoothValue.textColor = .systemGreen
+            } else if k1.seen || k2.seen {
+                overviewBluetoothValue.textColor = .systemOrange
+            } else {
+                overviewBluetoothValue.textColor = .systemRed
+            }
             overviewAutoStartButton.isEnabled = true
             overviewAutoStartButton.configuration?.title = AutoStartPolicy.shared.masterEnabled ? CWL("打开") : CWL("关闭")
             overviewAutoStartButton.configuration?.baseForegroundColor = AutoStartPolicy.shared.masterEnabled ? .systemGreen : .secondaryLabel
@@ -2362,6 +2412,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
             return
         }
+        let transportFailure = ["TCP10930", "TCP10922", "仪表会话已关闭",
+                                "接收仪表数据", "等待视频拉帧"]
+            .contains { message.contains($0) }
+        if transportFailure {
+            log(CWL("识别为传输层中断，不切换媒体组合，自动重连"))
+            scheduleAutoReconnect()
+            return
+        }
         // 全系自适应：协商失败就换下一组，不自动重连也不自动换车型。
         if outputMode == .zeehoAdaptive {
             advanceZeehoAdaptiveCombo()
@@ -2762,6 +2820,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func markOutputConnected() {
         negotiationWatchdog?.cancel()
         negotiationWatchdog = nil
+        cancelZeehoStaleSessionRebuild()
         autoReconnectAttempts = 0
         awaitingOutputConnection = false
         outputConnected = true
@@ -3462,6 +3521,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     @objc private func zeehoWakeAutoChanged() {
         UserDefaults.standard.set(zeehoWakeAutoStart.isOn, forKey: "zeehoWakeAutoStart")
+        if zeehoWakeAutoStart.isOn {
+            ensureZeehoProximityWakeTimer()
+            attemptZeehoProximityWake()
+        } else if !AutoStartPolicy.shared.backgroundWakeEnabled {
+            zeehoProximityWakeTimer?.invalidate()
+            zeehoProximityWakeTimer = nil
+        }
     }
 
     private func handleAutoStart(reason: String) {
@@ -3480,11 +3546,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         // BLE 自动启动时如果已配好唤醒密钥，先解锁 10930，否则 CarPlay 会因端口没开而失败。
         if reason.localizedCaseInsensitiveContains("BLE"),
-           ZeehoWakeStore.load() != nil, zeehoWakeAutoStart.isOn {
-            log(CWL("自动启动（{1}）：先 BLE 解锁 10930", [reason]))
+           ZeehoWakeStore.load() != nil,
+           zeehoWakeAutoStart.isOn || AutoStartPolicy.shared.backgroundWakeEnabled {
+            log(CWL("BLE 已出现：自动解锁 10930，不自动启动投屏"))
             beginAutoStartBackgroundTask()
-            autoWakeStartPending = true
-            startZeehoBleWake()
+            autoWakeStartPending = false
+            startZeehoBleWake(startProjectionWhenReady: false, fromProximity: true)
             return
         }
         log(CWL("自动启动 CarPlay：{1}", [reason]))
@@ -3524,6 +3591,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     @objc private func toggleReceiver() {
         if running || waitingForNetwork {
             AutoStartCoordinator.shared.recordManualStop()
+            zeehoDelayedRestart?.cancel()
+            zeehoDelayedRestart = nil
             stop()
             return
         }
@@ -3537,6 +3606,19 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // 组合测试的组间空档里用户点了启动：这是想停下测试，不是要起一个正常会话。
         if zeehoTestRunning, zeehoTestGroupIndex == nil {
             cancelZeehoComboTest()
+            return
+        }
+        if outputMode.zeehoProfile != nil, !testingCasting, !zeehoTestRunning,
+           !performingAutoStart, !restartingAutomatically,
+           !zeeho10930Unlocked, ZeehoWakeStore.load() != nil {
+            log(CWL("一键启动：先自动解锁 10930，随后自动启动投屏"))
+            statusLabel.text = CWL("正在解锁 10930…")
+            if zeehoProximityWakeInFlight {
+                zeehoProjectionRequestedWhileWaking = true
+                statusLabel.text = CWL("正在解锁 10930，完成后会自动启动投屏…")
+            } else {
+                startZeehoBleWake(startProjectionWhenReady: true)
+            }
             return
         }
         if outputMode.zeehoProfile != nil {
@@ -3563,6 +3645,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         if !performingAutoStart {
             AutoStartPolicy.shared.noteManualStart()
+        }
+        if !performingAutoStart && !restartingAutomatically {
+            zeehoStaleSessionRebuildAttempted = false
+            cancelZeehoStaleSessionRebuild()
+            zeeho10930Unlocked = false
+            zeeho10930UnlockedAt = nil
         }
         if !restartingAutomatically {
             networkRestartCount = 0
@@ -3875,6 +3963,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         testingCasting = false
         testPatternMode = false
         cancelCarPlayVideoSetupWatchdog()
+        cancelZeehoStaleSessionRebuild()
         // 正在某一组测试时被外部停止（用户点「停止测试投屏」、进后台等）：整个组合测试到此为止。
         // 组与组之间的 stop() 会先把 zeehoTestGroupIndex 置空，不会误伤。
         if zeehoTestRunning, zeehoTestGroupIndex != nil {
@@ -3986,6 +4075,48 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         carPlayVideoSetupWatchdog?.cancel()
         carPlayVideoSetupWatchdog = nil
         carPlayVideoSetupGeneration = UUID()
+    }
+
+    private func scheduleZeehoStaleSessionRebuild() {
+        guard outputMode.zeehoProfile != nil, running, !outputConnected,
+              !zeehoStaleSessionRebuildAttempted,
+              !zeehoStaleSessionRebuildScheduled else { return }
+        zeehoStaleSessionRebuild?.cancel()
+        zeehoStaleSessionRebuildScheduled = true
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.running, !self.outputConnected else { return }
+            self.zeehoStaleSessionRebuildScheduled = false
+            self.rebuildZeehoSessionAutomatically(
+                reason: CWL("10922 已连接但 10711/10710 未建立，自动重建一次"))
+        }
+        zeehoStaleSessionRebuild = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: item)
+    }
+
+    private func cancelZeehoStaleSessionRebuild() {
+        zeehoStaleSessionRebuild?.cancel()
+        zeehoStaleSessionRebuild = nil
+        zeehoStaleSessionRebuildScheduled = false
+    }
+
+    private func rebuildZeehoSessionAutomatically(reason: String) {
+        guard outputMode.zeehoProfile != nil, running, !outputConnected,
+              !zeehoStaleSessionRebuildAttempted else { return }
+        zeehoStaleSessionRebuildAttempted = true
+        cancelZeehoStaleSessionRebuild()
+        log(CWL("自动恢复：") + reason)
+        stop()
+        statusLabel.text = CWL("正在自动重建仪表媒体会话…")
+        zeehoDelayedRestart?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.running, !self.waitingForNetwork else { return }
+            self.zeehoDelayedRestart = nil
+            self.restartingAutomatically = true
+            self.toggleReceiver()
+            self.restartingAutomatically = false
+        }
+        zeehoDelayedRestart = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: item)
     }
 
     private func instrumentAutoStartEndpoint() -> (local: String, target: String, key: String)? {
@@ -4139,6 +4270,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         pictureInPicture.awaitAutomaticStart()
     }
     @objc private func becameActive() {
+        zeehoBLENodeMonitor.start()
+        ensureZeehoProximityWakeTimer()
         videoSurface.previewFrameRate = nil
         lastActiveAt = Date()
         refreshNetworkAddresses()
@@ -4281,6 +4414,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         DispatchQueue.main.async { [weak self] in self?.applyAppearance() }
     }
     @objc private func backgrounded() {
+        zeehoDelayedRestart?.cancel()
+        zeehoDelayedRestart = nil
+        zeehoBLENodeMonitor.stop()
+        zeehoProximityWakeTimer?.invalidate()
+        zeehoProximityWakeTimer = nil
         instrumentAutoStartGeneration = UUID()
         instrumentAutoStartTimer?.invalidate(); instrumentAutoStartTimer = nil
         updateCheckTask?.cancel()
@@ -4313,6 +4451,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             cancelCarPlayVideoSetupWatchdog()
         }
         if message.contains(CWL("媒体协商完成")), zeehoTestGroupIndex == nil, !zeehoTestRunning { scheduleNegotiationWatchdog() }
+        let armStaleRebuild = message.contains(CWL("10922 控制通道已就绪"))
+        let cancelStaleRebuild = message.contains(CWL("10711 已回连"))
+            || message.contains(CWL("10710 已回连"))
+            || message.contains(CWL("媒体协商完成"))
+            || message.contains(CWL("正在投屏"))
+        if armStaleRebuild || cancelStaleRebuild {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.outputMode.zeehoProfile != nil else { return }
+                if armStaleRebuild { self.scheduleZeehoStaleSessionRebuild() }
+                else { self.cancelZeehoStaleSessionRebuild() }
+            }
+        }
         detectMeterInfo(message)
         if let range = message.range(of: CWL("极核连接失败（原始）：")) {
             let raw = String(message[range.upperBound...])
@@ -5964,7 +6114,7 @@ extension ReceiverViewController {
                     : CWL("密钥已保存。关闭官方 App，点「BLE 唤醒并启动投屏」。")
             }
             return [
-                SettingsSection(footer: CWL("通过极核账号取这台车的 BLE 唤醒密钥（encryptValue/key），再连仪表 BLE 完成 0x5A→0x5D 握手，解锁 10930。唤醒期间保持 BLE 连接；官方 App 必须先退出。"), [
+                SettingsSection(footer: CWL("通过极核账号取这台车的 BLE 唤醒密钥（encryptValue/key），再连 K1/K2 完成 0x5A→0x5D 握手，解锁 10930。自动唤醒只解锁 10930，不会启动投屏；点主界面「启动投屏」后才会一键建立媒体会话。唤醒期间保持 BLE 连接，官方 App 必须先退出。"), [
                     .action(CWL("粘贴 ZH1 唤醒码"), icon: ("doc.on.clipboard.fill", .systemGreen)) { [unowned self] in
                         self.presentZeehoWakeCodeImport()
                     },
@@ -5980,8 +6130,9 @@ extension ReceiverViewController {
                     .action(CWL("导出 BLE 唤醒持久日志"), icon: ("square.and.arrow.up", .systemOrange)) { [unowned self] in
                         self.exportZeehoBleTrace()
                     },
-                    .control(CWL("唤醒后自动启动投屏"), icon: ("play.circle.fill", .systemTeal), self.zeehoWakeAutoStart),
+                    .control(CWL("蓝牙出现时自动解锁 10930"), icon: ("dot.radiowaves.left.and.right", .systemTeal), self.zeehoWakeAutoStart),
                     .info(CWL("密钥状态"), ZeehoWakeStore.load() == nil ? CWL("未获取") : CWL("已保存")),
+                    .info(CWL("10930 状态"), self.zeeho10930Unlocked ? CWL("已解锁，等待启动投屏") : CWL("尚未解锁")),
                     .note(self.zeehoWakeStatus)
                 ])
             ]
@@ -6198,11 +6349,76 @@ extension ReceiverViewController {
         (settingsNavigation ?? self).present(sheet, animated: true)
     }
 
-    private func startZeehoBleWake(startProjectionWhenReady: Bool = false) {
+    private func ensureZeehoProximityWakeTimer() {
+        guard zeehoProximityWakeTimer == nil else { return }
+        let timer = Timer(timeInterval: 12, repeats: true) { [weak self] _ in
+            self?.attemptZeehoProximityWake()
+        }
+        zeehoProximityWakeTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        attemptZeehoProximityWake()
+    }
+
+    private func attemptZeehoProximityWake() {
+        if zeeho10930Unlocked, let at = zeeho10930UnlockedAt,
+           Date().timeIntervalSince(at) > 300 {
+            zeeho10930Unlocked = false
+        }
+        guard UIApplication.shared.applicationState == .active,
+              view.window != nil,
+              outputMode.zeehoProfile != nil,
+              zeehoWakeAutoStart.isOn || AutoStartPolicy.shared.backgroundWakeEnabled,
+              ZeehoWakeStore.load() != nil,
+              !running, !waitingForNetwork,
+              !zeehoProximityWakeInFlight,
+              !zeeho10930Unlocked else { return }
+        log(CWL("靠近车辆：尝试自动解锁 10930（本轮不启动投屏）"))
+        startZeehoBleWake(startProjectionWhenReady: false, fromProximity: true)
+    }
+
+    private func startProjectionAfterBleWake() {
+        autoWakeStartPending = false
+        if waitingForNetwork {
+            statusLabel.text = CWL("10930 已解锁，正在等待仪表 Wi-Fi…")
+            return
+        }
+        let local = ReceiverConfiguration.wifiIPv4Address()
+        let target = explicitZeehoTarget
+        let wrongLAN = local.flatMap { local in
+            target.map { ReceiverConfiguration.isSameIPv4LAN(local, $0) == false }
+        } ?? false
+        if local == nil || wrongLAN {
+            statusLabel.text = CWL("10930 已解锁，正在等待手机加入仪表 Wi-Fi…")
+            waitForLocalNetwork(waitingForVehicle: false, expectedZeehoTarget: target)
+            return
+        }
+        zeeho10930Unlocked = false
+        zeeho10930UnlockedAt = nil
+        if running {
+            guard !outputConnected else {
+                log(CWL("BLE 唤醒成功，当前投屏已经正常，保持现有会话"))
+                return
+            }
+            rebuildZeehoSessionAutomatically(reason: CWL("BLE 已解锁 10930，替换尚未建立媒体端口的旧会话"))
+            return
+        }
+        let previous = performingAutoStart
+        performingAutoStart = true
+        toggleReceiver()
+        performingAutoStart = previous
+    }
+
+    private func startZeehoBleWake(startProjectionWhenReady: Bool = false,
+                                   fromProximity: Bool = false) {
         guard let material = ZeehoWakeStore.load() else {
             alert(CWL("还没有唤醒密钥"), CWL("先点「登录极核账号 / 获取唤醒密钥」，登录一次即可。"))
             return
         }
+        guard !zeehoProximityWakeInFlight else {
+            log(CWL("BLE 唤醒正在进行，忽略重复请求"))
+            return
+        }
+        zeehoProximityWakeInFlight = true
         ZeehoBleWakeTrace.append("===== 启动 BLE 唤醒 · HMI \(material.hmiAddress ?? "-") =====")
         zeehoBleWake?.stop()
         let snapshot = VehicleAutoStartManager.shared.snapshot
@@ -6223,19 +6439,29 @@ extension ReceiverViewController {
         }
         wake.onReady = { [weak self] in
             guard let self else { return }
+            self.zeehoProximityWakeInFlight = false
+            self.zeeho10930Unlocked = true
+            self.zeeho10930UnlockedAt = Date()
             self.zeehoWakeStatus.text = CWL("BLE 唤醒成功，10930 已解锁；保持连接中。")
             self.log(CWL("极核 BLE 唤醒成功，已解锁 10930"))
-            if (startProjectionWhenReady || self.zeehoWakeAutoStart.isOn),
-               !self.running, !self.waitingForNetwork {
-                let automatic = self.autoWakeStartPending
-                self.autoWakeStartPending = false
-                if automatic { self.performingAutoStart = true }
-                self.toggleReceiver()
-                if automatic { self.performingAutoStart = false }
+            if fromProximity {
+                self.zeehoWakeStatus.text = CWL("10930 已解锁，等待在主界面启动投屏。")
+                self.log(CWL("靠近车辆自动解锁完成，未启动投屏"))
+                if self.zeehoProjectionRequestedWhileWaking {
+                    self.zeehoProjectionRequestedWhileWaking = false
+                    self.startProjectionAfterBleWake()
+                }
+                return
+            }
+            if startProjectionWhenReady || self.zeehoWakeAutoStart.isOn {
+                self.zeehoStaleSessionRebuildAttempted = false
+                self.startProjectionAfterBleWake()
             }
         }
         wake.onFailure = { [weak self] reason in
             guard let self else { return }
+            self.zeehoProximityWakeInFlight = false
+            self.zeehoProjectionRequestedWhileWaking = false
             self.autoWakeStartPending = false
             self.zeehoWakeStatus.text = CWL("BLE 唤醒失败：") + reason
             self.log(CWL("极核 BLE 唤醒失败：") + reason)
@@ -6943,6 +7169,12 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.17（极核专版）"), [
+                    (CWL("蓝牙"), CWL("主界面实时显示 K1/K2 的已发现、RSSI、已连接和预设状态；K1/K2 仅作为 BLE 认证候选，ZEEHO-001334 不混入 BLE 节点列表")),
+                    (CWL("自动解锁"), CWL("蓝牙出现或前台每 12 秒尝试一次 K1/K2 BLE 唤醒，只执行 0x5A→0x5D，不启动 CarPlay；收到 0x5D 后停止重复唤醒并等待用户启动投屏")),
+                    (CWL("一键投屏"), CWL("主界面点击一次会先确认 10930 已解锁，再清理旧 CarPlay/PXC 会话并启动全新会话；BLE 已连接但尚未出媒体端口时自动停止旧会话、等待 2 秒并重建一次")),
+                    (CWL("连接恢复"), CWL("10930 初始 TCP connect、探测和应答统一自动重试约 15 秒；只有 10922、没有 10711/10710 时自动执行一次等效的停止再启动，不再误判为三种媒体组合全部失败"))
+                ]),
                 changelogSection(CWL("1.5.16（极核专版）"), [
                     (CWL("问题"), CWL("AE4i 可在仪表未开机时先建立 10922，原逻辑等待 20 秒没有 10711/10710 就报媒体会话未就绪；开机后用户在仪表选择导航/投屏时连接反而已经结束")),
                     (CWL("修改"), CWL("旧栈检测到 10922 控制通道后持续待命，不再用固定媒体超时中断；仪表开机并进入导航/投屏后检测 10711/10710 并自动继续。Wi-Fi 自动恢复期间暂停普通自动启动，内部启动不再取消恢复状态")),
@@ -7633,6 +7865,118 @@ private enum ZeehoBleWakeTrace {
         defer { lock.unlock() }
         guard let url, let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
         return text
+    }
+}
+
+/// 独立监视 K1/K2 的 BLE 广播与连接状态。只观察，不绑定、不连接，
+/// 因此不会改变现有蓝牙预设，也不会和唤醒用的 Central 争夺连接。
+final class ZeehoBLENodeMonitor: NSObject, CBCentralManagerDelegate {
+    struct Node {
+        let id: UUID
+        let name: String
+        let rssi: Int?
+        let connected: Bool
+        let lastSeen: Date
+    }
+
+    private var central: CBCentralManager!
+    private var peripherals: [UUID: CBPeripheral] = [:]
+    private var latestNames: [UUID: String] = [:]
+    private var lastSeen: [UUID: Date] = [:]
+    private var latestRSSI: [UUID: Int] = [:]
+    private var staleTimer: Timer?
+    private var wantsScan = false
+    private var lastEmit = Date.distantPast
+    var onUpdate: (([Node]) -> Void)?
+
+    override init() {
+        super.init()
+        central = CBCentralManager(delegate: self, queue: .main,
+                                   options: [CBCentralManagerOptionShowPowerAlertKey: false])
+    }
+
+    func start() {
+        wantsScan = true
+        guard central.state == .poweredOn else { return }
+        central.scanForPeripherals(withServices: nil,
+                                   options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        staleTimer?.invalidate()
+        staleTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            self?.refreshConnectedAndEmit()
+        }
+        if let staleTimer { RunLoop.main.add(staleTimer, forMode: .common) }
+        refreshConnectedAndEmit()
+    }
+
+    func stop() {
+        wantsScan = false
+        central?.stopScan()
+        staleTimer?.invalidate()
+        staleTimer = nil
+        peripherals.removeAll()
+        latestNames.removeAll()
+        lastSeen.removeAll()
+        latestRSSI.removeAll()
+        onUpdate?([])
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        if central.state == .poweredOn, wantsScan { start() }
+        else if central.state != .poweredOn { onUpdate?([]) }
+    }
+
+    func centralManager(_ central: CBCentralManager,
+                        didDiscover peripheral: CBPeripheral,
+                        advertisementData: [String: Any],
+                        rssi RSSI: NSNumber) {
+        let advertised = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+        let name = (peripheral.name?.isEmpty == false ? peripheral.name : advertised) ?? ""
+        let upper = name.uppercased()
+        let services = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+        let isK1 = upper.contains("ZEEHOK1") || upper.contains("HOK1")
+        let isK2 = upper.contains("ZEEHOK2") || upper.contains("HOK2")
+        guard isK1 || isK2 || services.contains(ZeehoBleWake.serviceUUID) else { return }
+        peripherals[peripheral.identifier] = peripheral
+        latestNames[peripheral.identifier] = name
+        lastSeen[peripheral.identifier] = Date()
+        latestRSSI[peripheral.identifier] = RSSI.intValue == 127 ? -99 : RSSI.intValue
+        emitThrottled()
+    }
+
+    private func refreshConnectedAndEmit() {
+        guard wantsScan else { return }
+        for peripheral in central.retrieveConnectedPeripherals(withServices: [ZeehoBleWake.serviceUUID]) {
+            let upper = (peripheral.name ?? latestNames[peripheral.identifier] ?? "").uppercased()
+            guard upper.contains("HOK1") || upper.contains("HOK2") else { continue }
+            peripherals[peripheral.identifier] = peripheral
+            latestNames[peripheral.identifier] = peripheral.name ?? latestNames[peripheral.identifier] ?? ""
+            lastSeen[peripheral.identifier] = Date()
+        }
+        let cutoff = Date().addingTimeInterval(-12)
+        let staleIDs = lastSeen.compactMap { id, seen in
+            seen < cutoff && peripherals[id]?.state != .connected ? id : nil
+        }
+        for id in staleIDs {
+            peripherals.removeValue(forKey: id)
+            latestNames.removeValue(forKey: id)
+            lastSeen.removeValue(forKey: id)
+            latestRSSI.removeValue(forKey: id)
+        }
+        emitThrottled(force: true)
+    }
+
+    private func emitThrottled(force: Bool = false) {
+        guard force || Date().timeIntervalSince(lastEmit) >= 0.8 else { return }
+        lastEmit = Date()
+        let nodes = peripherals.compactMap { id, peripheral -> Node? in
+            let name = latestNames[id] ?? peripheral.name ?? ""
+            let upper = name.uppercased()
+            guard upper.contains("HOK1") || upper.contains("HOK2") else { return nil }
+            return Node(id: id, name: name, rssi: latestRSSI[id],
+                        connected: peripheral.state == .connected,
+                        lastSeen: lastSeen[id] ?? Date())
+        }.sorted { $0.name < $1.name }
+        onUpdate?(nodes)
     }
 }
 
