@@ -26,6 +26,8 @@ enum CarPlayInfo {
     }
 
     static func build(_ config: ReceiverConfiguration) -> [String: Any] {
+        let declaration = CarPlayAudioDeclarationMode.current
+        let declaresAudio = config.audioEnabled && declaration.declaresCarPlayAudio
         let area: [String: Any] = ["widthPixels": config.width, "heightPixels": config.height, "originXPixels": 0, "originYPixels": 0]
         var view = area; var safe = area; safe["drawUIOutsideSafeArea"] = true; view["safeArea"] = safe
         let widthPhysical = config.widthPhysicalMM
@@ -40,7 +42,7 @@ enum CarPlayInfo {
         let resource: [String: Any] = ["resourceID": 1, "transferType": 1, "transferPriority": 100,
             "takeConstraint": 100, "borrowConstraint": 100, "unborrowConstraint": 100]
         var resources = [resource]
-        if config.audioEnabled { var audio = resource; audio["resourceID"] = 2; resources.append(audio) }
+        if declaresAudio { var audio = resource; audio["resourceID"] = 2; resources.append(audio) }
         let modes: [String: Any] = ["resources": resources, "appStates": [
             ["appStateID": 2, "state": false], ["appStateID": 1, "speechMode": -1], ["appStateID": 3, "state": false]]]
         let hidDevices = [
@@ -49,7 +51,7 @@ enum CarPlayInfo {
             hidDevice(HID.media, name: CWL("CarWithin 多媒体键"), descriptor: mediaDescriptor),
             hidDevice(HID.telephony, name: CWL("CarWithin 电话键"), descriptor: telephonyDescriptor)
         ]
-        var info: [String: Any] = ["sourceVersion": "509.11", "features": NSNumber(value: features(audio: config.audioEnabled)), "statusFlags": 4,
+        var info: [String: Any] = ["sourceVersion": "509.11", "features": NSNumber(value: features(audio: declaresAudio)), "statusFlags": 4,
             "model": "CarWithin1,1", "manufacturer": "CarWithin", "deviceID": config.deviceID,
             "bluetoothIDs": [config.deviceID], "name": config.name, "rightHandDrive": config.rightHandDrive,
             "keepAliveLowPower": false, "keepAliveSendStatsAsBody": false, "modes": modes,
@@ -62,12 +64,12 @@ enum CarPlayInfo {
             info["oemIconLabel"] = config.oemIconLabel
             info["oemIcons"] = [["imageData": icon, "widthPixels": size, "heightPixels": size, "prerendered": true] as [String: Any]]
         }
-        if config.audioEnabled {
+        if declaresAudio {
             // Wireless CarPlay requires a compressed codec for every interactive
             // voice/alternate category, even when only music is currently playing.
             let types: [(Int, String)] = [(100,"compatibility"),(101,"compatibility"),(100,"default"),
                 (100,"media"),(100,"alert"),(100,"telephony"),(100,"speechRecognition"),(101,"default")]
-            let profiles: [(Int, String, Int, Int)] = [
+            let allProfiles: [(Int, String, Int, Int)] = [
                 (100, "compatibility", 0x8854, 0x54),
                 (101, "compatibility", 0x8800, 0),
                 (100, "default", 0x30000050, 0x30000050),
@@ -77,6 +79,9 @@ enum CarPlayInfo {
                 (100, "speechRecognition", 0x20000040, 0x20000040),
                 (101, "default", 0x40008800, 0),
                 (102, "media", 0xc00000, 0)]
+            let profiles = declaration.declaresMedia102
+                ? allProfiles
+                : allProfiles.filter { $0.0 != 102 }
             info["audioFormats"] = profiles.map { type, audioType, output, input -> [String: Any] in
                 var entry: [String: Any] = ["type": type, "audioType": audioType, "audioOutputFormats": output]
                 if input != 0 { entry["audioInputFormats"] = input }
@@ -84,8 +89,13 @@ enum CarPlayInfo {
             }
             // A type-only latency entry is the fallback for requests without an audioType.
             // Non-zero output latency matches the real prebuffer in CarPlayAudio (40 ms PCM/Opus, 180 ms AAC).
-            info["audioLatencies"] = (types + [(102,"media"),(102,"default")]).map { ["type": $0.0, "audioType": $0.1, "inputLatencyMicros": 0, "outputLatencyMicros": $0.0 == 102 ? 200000 : 50000] as [String: Any] }
-                + [100, 101, 102].map { ["type": $0, "inputLatencyMicros": 0, "outputLatencyMicros": $0 == 102 ? 200000 : 50000] as [String: Any] }
+            let latencyTypes = declaration.declaresMedia102
+                ? (types + [(102,"media"),(102,"default")])
+                : types.filter { $0.0 != 102 }
+            info["audioLatencies"] = latencyTypes.map { ["type": $0.0, "audioType": $0.1, "inputLatencyMicros": 0, "outputLatencyMicros": $0.0 == 102 ? 200000 : 50000] as [String: Any] }
+                + (declaration.declaresMedia102 ? [100, 101, 102] : [100, 101]).map {
+                    ["type": $0, "inputLatencyMicros": 0, "outputLatencyMicros": $0 == 102 ? 200000 : 50000] as [String: Any]
+                }
         }
         return info
     }

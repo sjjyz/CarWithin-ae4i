@@ -2,6 +2,37 @@ import Foundation
 import Darwin
 import Security
 
+/// CarPlay 音频声明实验。模式 2/3 用于验证视频-only 是否保留蓝牙 A2DP。
+enum CarPlayAudioDeclarationMode: Int, CaseIterable, Sendable {
+    case full = 0
+    case rejectMedia102 = 1
+    case voiceOnly = 2
+    case noAudio = 3
+
+    static let settingsKey = "carPlayAudioDeclarationMode"
+
+    var title: String {
+        switch self {
+        case .full: return CWL("完整音频（稳定）")
+        case .rejectMedia102: return CWL("完整声明 · 拒绝 102")
+        case .voiceOnly: return CWL("仅语音 · 无 102")
+        case .noAudio: return CWL("完全不声明音频")
+        }
+    }
+
+    static var current: Self {
+        Self(rawValue: UserDefaults.standard.integer(forKey: settingsKey)) ?? .full
+    }
+
+    static func setCurrent(_ mode: Self) {
+        UserDefaults.standard.set(mode.rawValue, forKey: settingsKey)
+    }
+
+    var declaresCarPlayAudio: Bool { self != .noAudio }
+    var declaresMedia102: Bool { self == .full || self == .rejectMedia102 }
+    var rejectsMedia102Setup: Bool { self == .rejectMedia102 || self == .voiceOnly }
+}
+
 struct ReceiverConfiguration {
     var name = "CarWithin"
     static let discoveryType = "_tds-carkit._tcp."

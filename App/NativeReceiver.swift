@@ -268,7 +268,9 @@ final class NativeReceiver {
             }
             do { self.airPlayIdentity = advertise ? try AirPlayCredentials() : nil }
             catch { self.fail(CWL("AirPlay 身份创建失败：{1}", [String(describing: error.localizedDescription)])); return }
-            if configuration.audioEnabled {
+            let effectiveAudioEnabled = configuration.audioEnabled
+                && CarPlayAudioDeclarationMode.current.declaresCarPlayAudio
+            if effectiveAudioEnabled {
                 do {
                     for bits: UInt64 in [0x10000000, 0x20000000, 0x40000000] {
                         let format = try ReceiverAudioFormat(bits: bits)
@@ -278,16 +280,18 @@ final class NativeReceiver {
                     self.log(CWL("原生 Opus 语音编解码器可用（16/24/48 kHz）"))
                 } catch { self.fail(CWL("无线音频编解码器不可用：{1}", [String(describing: error.localizedDescription)])); return }
             }
-            self.log(CWL("请求 {1}×{2} @ {3} FPS，{4}；音频{5}", [String(describing: configuration.width), String(describing: configuration.height), String(describing: configuration.maxFPS), String(describing: configuration.videoCodec.displayName), String(describing: configuration.audioEnabled ? CWL("已启用（PCM/AAC/Opus）") : CWL("已关闭"))]))
+            self.log(CWL("请求 {1}×{2} @ {3} FPS，{4}；音频{5}（模式：{6}）", [String(describing: configuration.width), String(describing: configuration.height), String(describing: configuration.maxFPS), String(describing: configuration.videoCodec.displayName), String(describing: effectiveAudioEnabled ? CWL("已启用（PCM/AAC/Opus）") : CWL("已关闭")), CarPlayAudioDeclarationMode.current.title]))
             self.listen(configuration: configuration, identity: identity, port: configuration.port, onReady: listening)
         }
     }
     private func listen(configuration: ReceiverConfiguration, identity: AccessoryIdentity, port: UInt16?, onReady: ((UInt16) -> Void)?) {
         let generation = self.generation
+        let effectiveAudioEnabled = configuration.audioEnabled
+            && CarPlayAudioDeclarationMode.current.declaresCarPlayAudio
         do {
             let candidate = try NWListener(using: .tcp, on: port.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any)
             if let airPlayIdentity {
-                let features = CarPlayInfo.features(audio: configuration.audioEnabled)
+                let features = CarPlayInfo.features(audio: effectiveAudioEnabled)
                 let txt: [String: String] = ["deviceid": configuration.deviceID,
                     "features": String(format: "0x%x,0x%x", UInt32(truncatingIfNeeded: features), UInt32(truncatingIfNeeded: features >> 32)),
                     "flags": "0x4", "model": "TDSCarKit1,1", "srcvers": "509.11", "protovers": "1.1",
@@ -534,8 +538,10 @@ final class NativeReceiver {
                 throw ProtocolError.malformed(CWL("在配件会话通过验证前收到 SETUP"))
             }
             if state.media == nil {
+                let audioEnabled = configuration.audioEnabled
+                    && CarPlayAudioDeclarationMode.current.declaresCarPlayAudio
                 let media = CarPlayMediaSession(queue: queue, secret: secret, peerAddress: state.peerAddress,
-                                                audioEnabled: configuration.audioEnabled, hevc: configuration.videoCodec == .h265)
+                                                audioEnabled: audioEnabled, hevc: configuration.videoCodec == .h265)
                 media.onLog = { [weak self] in self?.log($0) }
                 if configuration.browserAudio {
                     media.onBrowserAudio = { [weak self] stream, buffer, stamp in

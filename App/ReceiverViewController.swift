@@ -101,6 +101,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let toggle = UISwitch(); toggle.isOn = false; return toggle
     }()
     private let carPlayAudioA2DPFirstSwitch = UISwitch()
+    private let carPlayAudioDeclarationControl = ChoiceMenu(items: CarPlayAudioDeclarationMode.allCases.map(\.title))
     private var currentWiFiName: String?
     private var instrumentWiFiProbeOK = false
     private var probingInstrumentWiFi = false
@@ -1311,6 +1312,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         carPlayAudioA2DPFirstSwitch.isOn = UserDefaults.standard.bool(forKey: "carPlayAudioPreferA2DP")
         carPlayAudioA2DPFirstSwitch.addTarget(self, action: #selector(carPlayAudioA2DPFirstChanged), for: .valueChanged)
+        if !UserDefaults.standard.bool(forKey: "didEnableVoiceOnlyCarPlayAudio1519") {
+            UserDefaults.standard.set(true, forKey: "didEnableVoiceOnlyCarPlayAudio1519")
+            CarPlayAudioDeclarationMode.setCurrent(.voiceOnly)
+        }
+        carPlayAudioDeclarationControl.selectedSegmentIndex = CarPlayAudioDeclarationMode.current.rawValue
+        carPlayAudioDeclarationControl.addTarget(self, action: #selector(carPlayAudioDeclarationChanged), for: .valueChanged)
         zeehoWakeAutoStart.isOn = UserDefaults.standard.bool(forKey: "zeehoWakeAutoStart")
         zeehoWakeAutoStart.addTarget(self, action: #selector(zeehoWakeAutoChanged), for: .valueChanged)
         updateCurrentWiFiName()
@@ -3551,6 +3558,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         log(CWL("CarPlay 音频优先蓝牙 A2DP：{1}", [carPlayAudioA2DPFirstSwitch.isOn ? CWL("开") : CWL("关")]))
     }
 
+    @objc private func carPlayAudioDeclarationChanged() {
+        guard let mode = CarPlayAudioDeclarationMode(rawValue: carPlayAudioDeclarationControl.selectedSegmentIndex) else { return }
+        CarPlayAudioDeclarationMode.setCurrent(mode)
+        log(CWL("CarPlay 音频声明模式：{1}（下次启动生效）", [mode.title]))
+    }
+
     private func handleAutoStart(reason: String) {
         guard !awaitingVehicleWiFiReset else {
             log(CWL("自动启动（{1}）：等待 Wi-Fi 复位完成，忽略本次触发", [reason]))
@@ -5268,13 +5281,14 @@ extension ReceiverViewController {
                     ? CWL("更改在下次启动 CarPlay 时生效。使用 Wi-Fi 伴音时，通话和 Siri 留在 iPhone。")
                     : CWL("打开局域网接收页后可使用 Wi-Fi 伴音。更改在下次启动 CarPlay 时生效。")
             } else {
-                footer = CWL("极核仪表只听 CarPlay 画面。优先蓝牙 A2DP 时，CarPlay 音频只尝试蓝牙耳机或车机蓝牙，CarAudio 占用期间保持静音等待路由恢复，不主动切手机扬声器。关闭后恢复扬声器回退。更改在下次启动 CarPlay 时生效。")
+                footer = CWL("极核仪表只听 CarPlay 画面。实验模式：完整音频最稳；拒绝 102 或仅语音会保留车机蓝牙音乐，但可能使 CarPlay 无法建立；完全不声明音频风险最高。每次更改后需重新启动投屏。")
             }
             return [
                 SettingsSection(footer: footer, rows),
                 SettingsSection(footer: CWL("当前声音路由与耳机选择。"), [
                     .info("当前声音路由", audioRouteDescription),
                     .control("CarPlay声音优先蓝牙A2DP", icon: ("headphones", .systemTeal), carPlayAudioA2DPFirstSwitch),
+                    .control("CarPlay音频声明（实验）", icon: ("waveform.path", .systemPurple), carPlayAudioDeclarationControl),
                     .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
                 ])
             ]
@@ -7209,6 +7223,10 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.19（极核专版）"), [
+                    (CWL("音频实验"), CWL("新增 CarPlay 音频声明模式：完整音频 / 完整声明拒绝 102 / 仅语音无 102 / 完全不声明音频。默认仅语音无 102，用于验证视频是否继续、车机蓝牙 A2DP 是否保留")),
+                    (CWL("诊断"), CWL("启动日志记录当前音频声明模式与是否启用音频；拒绝 102 时单独记录"))
+                ]),
                 changelogSection(CWL("1.5.18（极核专版）"), [
                     (CWL("音频实验"), CWL("CarPlay 音频改为蓝牙 A2DP 优先：路由只有 CarAudio 时保持静音等待，不再自动切手机扬声器；音频路由变化后下一批数据包立即重试。默认开启，可在声音页关闭")),
                     (CWL("诊断"), CWL("音频路由变化日志增加变化原因、旧路由和新路由；投屏中在系统里选择耳机或车机蓝牙后，CarWithin 会重新尝试输出"))

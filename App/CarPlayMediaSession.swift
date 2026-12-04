@@ -41,6 +41,10 @@ final class CarPlayMediaSession {
                 guard let type = stream["type"] as? NSNumber else { throw ProtocolError.malformed(CWL("媒体流类型")) }
                 onLog?(CWL("已请求媒体流 {1}，音频格式 {2}", [String(describing: type), String(describing: (stream["audioFormat"] as? NSNumber)?.stringValue ?? CWL("无"))]))
                 if [100, 101, 102].contains(type.intValue), audioEnabled {
+                    if type.intValue == 102, CarPlayAudioDeclarationMode.current.rejectsMedia102Setup {
+                        onLog?(CWL("实验模式：拒绝媒体音频流 102，保持 CarPlay 视频"))
+                        continue
+                    }
                     guard eventListener != nil, let connectionID = stream["streamConnectionID"] as? NSNumber,
                           let bits = stream["audioFormat"] as? NSNumber else { throw ProtocolError.malformed(CWL("音频 SETUP 字段")) }
                     let format = try ReceiverAudioFormat(bits: bits.uint64Value)
