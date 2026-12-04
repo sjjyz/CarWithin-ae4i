@@ -21,6 +21,14 @@ final class NativeReceiver {
             if !enabled { self?.localSkipping = false }
         }
     }
+
+    /// 系统音频路由变化（例如用户选中蓝牙耳机或 ZEEHO）后，
+    /// 让下一批到达的 CarPlay 音频包立即重新尝试播放。
+    func audioRouteDidChange() {
+        queue.async { [weak self] in
+            self?.sessions.values.forEach { $0.media?.noteRouteChanged() }
+        }
+    }
     #if DEBUG
     private var diagnosticStarted = ProcessInfo.processInfo.systemUptime
     private var diagnosticCPU = TailingPerformanceDiagnostics.cpuTime()

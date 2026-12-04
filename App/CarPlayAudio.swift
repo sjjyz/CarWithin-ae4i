@@ -43,6 +43,12 @@ private final class AudioDatagramPort {
 }
 
 final class CarPlayAudio {
+    /// 极核专版实验：CarPlay 音频优先输出到蓝牙 A2DP；
+    /// 当前路由只有 CarAudio 时保持静音并等待路由恢复，不主动抢手机扬声器。
+    static var prefersBluetoothA2DP: Bool {
+        UserDefaults.standard.bool(forKey: "carPlayAudioPreferA2DP")
+    }
+
     let dataPort: UInt16
     let controlPort: UInt16
     let format: ReceiverAudioFormat
@@ -97,6 +103,17 @@ final class CarPlayAudio {
         }
         data.onPacket = { [weak self] in self?.receive($0) }
     }
+
+    /// 系统音频路由变化后，允许下一次到达的音频包立即重新尝试播放。
+    func noteRouteChanged() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.playbackUnavailable = false
+            self.loggedPlaybackUnavailable = false
+            self.retryPlaybackAt = 0
+        }
+    }
+
     private func receive(_ wire: Data) {
         guard active else { return }
         // CarAudio is the virtual loopback created by our own CarPlay accessory.
@@ -143,18 +160,29 @@ final class CarPlayAudio {
                 do {
                     try session.setActive(true)
                 } catch {
-                    // iOS 16 在同一设备 CarPlay 音频流已占用 CarAudio 时，普通
-                    // playback 激活会返回 -50。尝试切到默认扬声器路由；失败时
-                    // 仍保持视频，且后续音频包会隔一段时间再试。
+                    if Self.prefersBluetoothA2DP {
+                        onLog?(CWL("A2DP 优先：当前路由 {1}，等待蓝牙 A2DP 恢复", [
+                            session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+                        ]))
+                        throw error
+                    }
                     try activateSpeakerFallback(on: session, options: options)
                 }
                 let routes = session.currentRoute.outputs
-                if !Self.hasSpeakerOverride, !routes.isEmpty,
+                let hasA2DP = routes.contains { $0.portType == .bluetoothA2DP }
+                if hasA2DP {
+                    onLog?(CWL("CarPlay 音频使用蓝牙 A2DP 输出"))
+                } else if !Self.hasSpeakerOverride, !routes.isEmpty,
                    routes.allSatisfy({ $0.portType == .carAudio }) {
+                    if Self.prefersBluetoothA2DP {
+                        throw NSError(domain: "TDSCarKit.AudioRoute", code: -50,
+                                      userInfo: [NSLocalizedDescriptionKey: CWL("等待蓝牙 A2DP 路由")])
+                    }
                     try activateSpeakerFallback(on: session, options: options)
                 }
                 let finalRoutes = session.currentRoute.outputs
-                if !finalRoutes.isEmpty && finalRoutes.allSatisfy({ $0.portType == .carAudio }) {
+                if !finalRoutes.isEmpty && finalRoutes.allSatisfy({ $0.portType == .carAudio })
+                    && !Self.hasSpeakerOverride {
                     throw NSError(domain: "TDSCarKit.AudioRoute", code: -50,
                                   userInfo: [NSLocalizedDescriptionKey: CWL("CarAudio 虚拟路由无法回放到本机音频设备")])
                 }

@@ -143,6 +143,10 @@ final class CarPlayMediaSession {
         flushNightMode()
     }
     var hasEventChannel: Bool { event != nil && eventCipher != nil }
+
+    func noteRouteChanged() {
+        audio.values.forEach { $0.noteRouteChanged() }
+    }
     /// Full multitouch state: every slot is reported each time; missing slots report up.
     func touch(_ contacts: [CarPlayInfo.TouchContact]) {
         _ = sendHID(CarPlayInfo.HID.touch, CarPlayInfo.touchReport(contacts), label: CWL("触控"))

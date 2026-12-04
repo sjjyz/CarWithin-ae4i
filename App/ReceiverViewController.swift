@@ -100,6 +100,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let zeehoWakeAutoStart: UISwitch = {
         let toggle = UISwitch(); toggle.isOn = false; return toggle
     }()
+    private let carPlayAudioA2DPFirstSwitch = UISwitch()
     private var currentWiFiName: String?
     private var instrumentWiFiProbeOK = false
     private var probingInstrumentWiFi = false
@@ -712,6 +713,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private static let authorURL = URL(string: "https://v.douyin.com/x64M2NbYj0A/")!
     private var lines: [String] = []
     private var launchedTransportTest = false
+    private var audioRouteObserver: NSObjectProtocol?
     private var zeehoBLENodes: [ZeehoBLENodeMonitor.Node] = []
     private var zeehoProximityWakeTimer: Timer?
     private var zeehoProximityWakeInFlight = false
@@ -1303,6 +1305,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             UserDefaults.standard.set(true, forKey: "didEnableZeehoAutoUnlock1517")
             UserDefaults.standard.set(true, forKey: "zeehoWakeAutoStart")
         }
+        if !UserDefaults.standard.bool(forKey: "didEnableCarPlayAudioA2DPFirst1518") {
+            UserDefaults.standard.set(true, forKey: "didEnableCarPlayAudioA2DPFirst1518")
+            UserDefaults.standard.set(true, forKey: "carPlayAudioPreferA2DP")
+        }
+        carPlayAudioA2DPFirstSwitch.isOn = UserDefaults.standard.bool(forKey: "carPlayAudioPreferA2DP")
+        carPlayAudioA2DPFirstSwitch.addTarget(self, action: #selector(carPlayAudioA2DPFirstChanged), for: .valueChanged)
         zeehoWakeAutoStart.isOn = UserDefaults.standard.bool(forKey: "zeehoWakeAutoStart")
         zeehoWakeAutoStart.addTarget(self, action: #selector(zeehoWakeAutoChanged), for: .valueChanged)
         updateCurrentWiFiName()
@@ -1322,11 +1330,19 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         NotificationCenter.default.addObserver(self, selector: #selector(backgrounded), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(airPlayAudioRouteChanged),
             name: AVAudioSession.routeChangeNotification, object: nil)
+        audioRouteObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            self?.noteAudioRouteChange(notification)
+        }
         updateTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             self?.checkForUpdates(manual: false)
         }
     }
     deinit {
+        if let audioRouteObserver {
+            NotificationCenter.default.removeObserver(audioRouteObserver)
+        }
         instrumentAutoStartTimer?.invalidate()
         zeehoProximityWakeTimer?.invalidate()
         zeehoStaleSessionRebuild?.cancel()
@@ -3530,6 +3546,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
 
+    @objc private func carPlayAudioA2DPFirstChanged() {
+        UserDefaults.standard.set(carPlayAudioA2DPFirstSwitch.isOn, forKey: "carPlayAudioPreferA2DP")
+        log(CWL("CarPlay 音频优先蓝牙 A2DP：{1}", [carPlayAudioA2DPFirstSwitch.isOn ? CWL("开") : CWL("关")]))
+    }
+
     private func handleAutoStart(reason: String) {
         guard !awaitingVehicleWiFiReset else {
             log(CWL("自动启动（{1}）：等待 Wi-Fi 复位完成，忽略本次触发", [reason]))
@@ -5247,12 +5268,13 @@ extension ReceiverViewController {
                     ? CWL("更改在下次启动 CarPlay 时生效。使用 Wi-Fi 伴音时，通话和 Siri 留在 iPhone。")
                     : CWL("打开局域网接收页后可使用 Wi-Fi 伴音。更改在下次启动 CarPlay 时生效。")
             } else {
-                footer = CWL("极核仪表只听 CarPlay 画面。选择「由 iPhone 输出」时仍保留 iOS 16 所需的音频协商，并优先使用蓝牙设备，其次尝试 iPhone 扬声器；若系统强制保持在 CarAudio，则暂时静音但不会中断画面，音频路由变化后会再次尝试。更改在下次启动 CarPlay 时生效。")
+                footer = CWL("极核仪表只听 CarPlay 画面。优先蓝牙 A2DP 时，CarPlay 音频只尝试蓝牙耳机或车机蓝牙，CarAudio 占用期间保持静音等待路由恢复，不主动切手机扬声器。关闭后恢复扬声器回退。更改在下次启动 CarPlay 时生效。")
             }
             return [
                 SettingsSection(footer: footer, rows),
                 SettingsSection(footer: CWL("当前声音路由与耳机选择。"), [
                     .info("当前声音路由", audioRouteDescription),
+                    .control("CarPlay声音优先蓝牙A2DP", icon: ("headphones", .systemTeal), carPlayAudioA2DPFirstSwitch),
                     .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
                 ])
             ]
@@ -6761,6 +6783,24 @@ extension ReceiverViewController {
         }
     }
 
+    private func noteAudioRouteChange(_ notification: Notification) {
+        guard let info = notification.userInfo else { return }
+        let reasonValue = info[AVAudioSessionRouteChangeReasonKey] as? UInt
+        let reason = reasonValue.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+        let previous = (info[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription)?
+            .outputs.map { $0.portType.rawValue }.joined(separator: ",") ?? "-"
+        let current = AVAudioSession.sharedInstance().currentRoute.outputs
+            .map { $0.portType.rawValue }.joined(separator: ",")
+        log(CWL("音频路由变化：原因 {1}，旧路由 {2}，新路由 {3}", [
+            reason.map { String(describing: $0.rawValue) } ?? String(describing: reasonValue ?? 0),
+            previous.isEmpty ? "-" : previous,
+            current.isEmpty ? "-" : current
+        ]))
+        receiver.audioRouteDidChange()
+        refreshAirPlayPlaybackStatus()
+        reloadVisibleSettings()
+    }
+
     private func refreshAirPlayPlaybackStatus() {
         guard running, outputMode == .airPlay, airPlayReady, let player = airPlayPlayer,
               let item = player.currentItem else { return }
@@ -7169,6 +7209,10 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.18（极核专版）"), [
+                    (CWL("音频实验"), CWL("CarPlay 音频改为蓝牙 A2DP 优先：路由只有 CarAudio 时保持静音等待，不再自动切手机扬声器；音频路由变化后下一批数据包立即重试。默认开启，可在声音页关闭")),
+                    (CWL("诊断"), CWL("音频路由变化日志增加变化原因、旧路由和新路由；投屏中在系统里选择耳机或车机蓝牙后，CarWithin 会重新尝试输出"))
+                ]),
                 changelogSection(CWL("1.5.17（极核专版）"), [
                     (CWL("蓝牙"), CWL("主界面实时显示 K1/K2 的已发现、RSSI、已连接和预设状态；K1/K2 仅作为 BLE 认证候选，ZEEHO-001334 不混入 BLE 节点列表")),
                     (CWL("自动解锁"), CWL("蓝牙出现或前台每 12 秒尝试一次 K1/K2 BLE 唤醒，只执行 0x5A→0x5D，不启动 CarPlay；收到 0x5D 后停止重复唤醒并等待用户启动投屏")),
