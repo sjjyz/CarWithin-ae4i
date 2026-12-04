@@ -516,11 +516,27 @@ enum Zeeho62Legacy {
                 }
             }
             defer { announcement.close() }
-            let deadline = Date().addingTimeInterval(20)
             condition.lock()
             defer { condition.unlock() }
-            while !closed && failure == nil && (signedHUID == nil || video == nil || !mediaStarted || (isZeeho && reverseControl == nil)) {
-                if !condition.wait(until: deadline) { throw TailingError.timeout("媒体会话未就绪，请退出官方投屏并重新开启仪表投屏") }
+            if isZeeho {
+                // 未开机时可先建立 10922；10711/10710 会等仪表开机并进入
+                // 导航/投屏后才回连，因此这里持续等待而不是按 20 秒判失败。
+                var loggedWaitingForDashboard = false
+                while !closed && failure == nil &&
+                        (signedHUID == nil || video == nil || !mediaStarted || reverseControl == nil) {
+                    if !loggedWaitingForDashboard, signedHUID != nil, reverseControl != nil, video == nil {
+                        loggedWaitingForDashboard = true
+                        log(CWL("极核 10922 控制通道已就绪；等待仪表开机并进入导航/投屏"))
+                    }
+                    condition.wait()
+                }
+            } else {
+                let deadline = Date().addingTimeInterval(20)
+                while !closed && failure == nil && (signedHUID == nil || video == nil || !mediaStarted) {
+                    if !condition.wait(until: deadline) {
+                        throw TailingError.timeout("媒体会话未就绪，请退出官方投屏并重新开启仪表投屏")
+                    }
+                }
             }
             try checkLocked()
             UserDefaults.standard.set(targetIP, forKey: TailingDiscovery.savedAddressKey)

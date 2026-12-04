@@ -43,7 +43,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         var explanation: String {
             switch self {
             case .carWithin: return CWL("声音由当前接收设备播放，例如 iPad 的扬声器。")
-            case .phone: return CWL("CarPlay 画面只投到仪表，声音保留在本机。蓝牙耳机已作为当前输出时会送到耳机；若只有 CarAudio 虚拟路由，则自动静音，不影响画面。")
+            case .phone: return CWL("CarPlay 画面只投到仪表。声音优先送到已连接的蓝牙设备；若系统只提供 CarAudio，会尝试切换 iPhone 扬声器，失败时自动静音且不影响画面。")
             case .browser: return CWL("由接收画面的设备播放。画面自动播放后，若网页提示「开启声音」，点一下即可。")
             }
         }
@@ -356,6 +356,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     private var activeZeehoAddressField: UITextField {
         outputMode == .zeehoSEPlus ? zeehoSEPlusAddressField : zeehoAddressField
+    }
+    private var explicitZeehoTarget: String? {
+        guard !usesAutomaticZeehoAddress else { return nil }
+        let value = (activeZeehoAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
     }
     private func updateZeehoStatus(_ message: String) {
         if testingCasting, zeehoTestRunning, zeehoTestGroupIndex != nil {
@@ -3460,6 +3465,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func handleAutoStart(reason: String) {
+        guard !awaitingVehicleWiFiReset else {
+            log(CWL("自动启动（{1}）：等待 Wi-Fi 复位完成，忽略本次触发", [reason]))
+            return
+        }
         guard !running, !waitingForNetwork else {
             log(CWL("自动启动（{1}）：已在运行或正在连接，忽略", [reason]))
             return
@@ -3519,6 +3528,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             return
         }
         if awaitingVehicleWiFiReset {
+            guard !performingAutoStart && !restartingAutomatically else {
+                log(CWL("内部启动请求未取消正在等待的 Wi-Fi 复位"))
+                return
+            }
             cancelVehicleWiFiResetRecovery(status: CWL("已改为手动启动"))
         }
         // 组合测试的组间空档里用户点了启动：这是想停下测试，不是要起一个正常会话。
@@ -3538,6 +3551,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 else if !bluetoothConnected { missing.append(CWL("仪表蓝牙未连接")) }
                 alert(CWL("请检查连接状态"), missing.joined(separator: "\n") + "\n\n" + CWL("请在主界面确认 Wi-Fi/蓝牙状态，绑定蓝牙预设后再启动投屏。"))
                 refreshOverview()
+                return
+            }
+            if let local = ReceiverConfiguration.wifiIPv4Address(),
+               let target = explicitZeehoTarget,
+               !ReceiverConfiguration.isSameIPv4LAN(local, target) {
+                log(CWL("仪表 Wi-Fi 尚未恢复：本机 {1}，仪表 {2}，等待重新关联", [local, target]))
+                waitForLocalNetwork(waitingForVehicle: false, expectedZeehoTarget: target)
                 return
             }
         }
@@ -3620,7 +3640,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if modeControl.selectedSegmentIndex == 1 {
             guard let identity else { return }
             guard let address = localCarPlayAddress else {
-                waitForLocalNetwork(waitingForVehicle: false)
+                waitForLocalNetwork(waitingForVehicle: false, expectedZeehoTarget: explicitZeehoTarget)
                 return
             }
             var config = ReceiverConfiguration(name: nameField.text ?? "CarWithin", address: address,
@@ -3776,22 +3796,36 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
 
-    private func waitForLocalNetwork(waitingForVehicle: Bool) {
+    private func waitForLocalNetwork(waitingForVehicle: Bool, expectedZeehoTarget: String? = nil) {
         waitingForNetwork = true
         modeControl.isEnabled = false
         setEditing(false)
         startButton.setTitle(CWL("取消连接"), for: .normal)
-        statusLabel.text = waitingForVehicle
-            ? "正在连接车辆。请在系统设置加入仪表 Wi-Fi。"
-            : CWL("正在等待 Wi-Fi 分配 IP 地址…")
+        if let expectedZeehoTarget {
+            statusLabel.text = CWL("正在等待手机重新加入仪表 Wi-Fi（仪表 {1}）…", [expectedZeehoTarget])
+        } else {
+            statusLabel.text = waitingForVehicle
+                ? "正在连接车辆。请在系统设置加入仪表 Wi-Fi。"
+                : CWL("正在等待 Wi-Fi 分配 IP 地址…")
+        }
         networkStartupTask?.cancel()
         networkStartupTask = Task { [weak self] in
             var candidate: String?
-            for _ in 0..<(waitingForVehicle ? 120 : 20) {
+            let attempts = expectedZeehoTarget == nil ? (waitingForVehicle ? 120 : 20) : 240
+            for _ in 0..<attempts {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled, let self else { return }
                 let address = self.localCarPlayAddress
-                if let address, address == candidate, UIApplication.shared.applicationState == .active {
+                let subnetReady: Bool
+                if let expectedZeehoTarget {
+                    subnetReady = address.map {
+                        ReceiverConfiguration.isSameIPv4LAN($0, expectedZeehoTarget)
+                    } ?? false
+                } else {
+                    subnetReady = true
+                }
+                if let address, address == candidate, subnetReady,
+                   UIApplication.shared.applicationState == .active {
                     self.waitingForNetwork = false
                     self.modeControl.isEnabled = true
                     self.setEditing(true)
@@ -3804,7 +3838,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
             guard let self else { return }
             self.stop()
-            self.statusLabel.text = CWL("未获得 Wi-Fi 地址。请连接正确的 Wi-Fi 后重试。")
+            self.statusLabel.text = expectedZeehoTarget == nil
+                ? CWL("未获得 Wi-Fi 地址。请连接正确的 Wi-Fi 后重试。")
+                : CWL("仍未回到仪表 Wi-Fi。请确认系统 Wi-Fi 已连接 ZEEHO 热点后重试。")
         }
     }
 
@@ -3914,7 +3950,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let task = DispatchWorkItem { [weak self] in
             guard let self, self.startupHintGeneration == generation, self.running,
                   !self.displayedVideo, self.modeControl.selectedSegmentIndex == 1 else { return }
-            self.startupHint.text = CWL("连接较久时，可尝试在系统设置中关闭再打开 Wi-Fi。当前仍在继续连接。")
+            self.startupHint.text = self.outputMode.zeehoProfile != nil
+                ? CWL("CarPlay 已准备，正在等待仪表开机并进入导航/投屏；此阶段无需断开 Wi-Fi。")
+                : CWL("连接较久时，可尝试在系统设置中关闭再打开 Wi-Fi。当前仍在继续连接。")
             self.startupHint.isHidden = false
         }
         startupHintTask = task
@@ -4387,6 +4425,7 @@ extension ReceiverViewController {
             self.updateCurrentWiFiName()
             self.updateInstrumentWiFiProbe()
             guard AutoStartPolicy.shared.canAutoStart, !self.running, !self.waitingForNetwork,
+                  !self.awaitingVehicleWiFiReset,
                   self.outputMode.zeehoProfile != nil else {
                 self.autoStartTicks = 0
                 return
@@ -5058,7 +5097,7 @@ extension ReceiverViewController {
                     ? CWL("更改在下次启动 CarPlay 时生效。使用 Wi-Fi 伴音时，通话和 Siri 留在 iPhone。")
                     : CWL("打开局域网接收页后可使用 Wi-Fi 伴音。更改在下次启动 CarPlay 时生效。")
             } else {
-                footer = CWL("「由 iPhone 输出」现在用于 CarPlay 纯视频：仍保留 iOS 16 所需的音频协商，但声音只尝试本机扬声器或蓝牙耳机；CarAudio 虚拟路由会自动丢弃音频。其他应用的声音是否走蓝牙仍由 iOS 当前路由决定。更改在下次启动 CarPlay 时生效。")
+                footer = CWL("极核仪表只听 CarPlay 画面。选择「由 iPhone 输出」时仍保留 iOS 16 所需的音频协商，并优先使用蓝牙设备，其次尝试 iPhone 扬声器；若系统强制保持在 CarAudio，则暂时静音但不会中断画面，音频路由变化后会再次尝试。更改在下次启动 CarPlay 时生效。")
             }
             return [
                 SettingsSection(footer: footer, rows),
@@ -6904,6 +6943,12 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.16（极核专版）"), [
+                    (CWL("问题"), CWL("AE4i 可在仪表未开机时先建立 10922，原逻辑等待 20 秒没有 10711/10710 就报媒体会话未就绪；开机后用户在仪表选择导航/投屏时连接反而已经结束")),
+                    (CWL("修改"), CWL("旧栈检测到 10922 控制通道后持续待命，不再用固定媒体超时中断；仪表开机并进入导航/投屏后检测 10711/10710 并自动继续。Wi-Fi 自动恢复期间暂停普通自动启动，内部启动不再取消恢复状态")),
+                    (CWL("网络"), CWL("启动前核对手机和仪表是否处于同一 IPv4 网段；离开信号范围后若仍拿到家庭网络地址，自动等待手机重新加入仪表 Wi-Fi 并稳定后再启动")),
+                    (CWL("声音"), CWL("CarAudio 不再永久丢弃音频：优先蓝牙 A2DP，失败时尝试 iPhone 扬声器；仍被 iOS 拒绝时保持画面，并在路由冷却后自动再次尝试。日志会区分协议拒绝与本机路由不可用"))
+                ]),
                 changelogSection(CWL("1.5.15（极核专版）"), [
                     (CWL("问题"), CWL("AE4i 把 0x30030 明确回为不支持；启动前发送它会增加延迟并可能把 0x80000010 误判为本轮启动失败。停止后仪表仍可能保留 10711/10710，旧版本只在同一条已失效连接上反复重试")),
                     (CWL("修改"), CWL("保留 1.5.13 的 FIN 半关闭；删除启动前和停止时的 0x30030；检测到“媒体会话未就绪”后停止无效重试，提示关闭再打开 Wi‑Fi，并在重新关联后自动 BLE 唤醒、切回旧栈 H.264 重试")),

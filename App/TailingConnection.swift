@@ -134,11 +134,27 @@ final class TailingConnection: @unchecked Sendable {
             }
         }
         defer { announcement.close() }
-        let deadline = Date().addingTimeInterval(20)
         condition.lock()
         defer { condition.unlock() }
-        while !closed && failure == nil && (signedHUID == nil || video == nil || !mediaStarted || (isZeeho && reverseControl == nil)) {
-            if !condition.wait(until: deadline) { throw TailingError.timeout(CWL("媒体会话未就绪，请退出官方投屏并重新开启仪表投屏")) }
+        if isZeeho {
+            // AE4i 可以在仪表尚未开机时先建立 10922。此时 10711/10710 要等
+            // 用户开机并在仪表选择导航/投屏后才会出现，不能按普通媒体超时终止。
+            var loggedWaitingForDashboard = false
+            while !closed && failure == nil &&
+                    (signedHUID == nil || video == nil || !mediaStarted || reverseControl == nil) {
+                if !loggedWaitingForDashboard, signedHUID != nil, reverseControl != nil, video == nil {
+                    loggedWaitingForDashboard = true
+                    log(CWL("极核 10922 控制通道已就绪；等待仪表开机并进入导航/投屏"))
+                }
+                condition.wait()
+            }
+        } else {
+            let deadline = Date().addingTimeInterval(20)
+            while !closed && failure == nil && (signedHUID == nil || video == nil || !mediaStarted) {
+                if !condition.wait(until: deadline) {
+                    throw TailingError.timeout(CWL("媒体会话未就绪，请退出官方投屏并重新开启仪表投屏"))
+                }
+            }
         }
         try checkLocked()
         guard let mediaSize else { throw TailingError.protocolFailure("仪表启动了视频但未协商画面尺寸") }

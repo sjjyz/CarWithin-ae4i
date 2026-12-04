@@ -11,15 +11,16 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15-intel
-    timeout-minutes: 40
+    runs-on: macos-26
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Select newest Xcode
         run: |
-          for candidate in /Applications/Xcode_16.4.app /Applications/Xcode_16.3.app \
+          for candidate in /Applications/Xcode_26.1.app /Applications/Xcode_26.0.app \
+            /Applications/Xcode_26.app /Applications/Xcode_16.4.app /Applications/Xcode_16.3.app \
             /Applications/Xcode_16.2.app /Applications/Xcode_16.1.app /Applications/Xcode_16.app; do
             if [ -d "$candidate" ]; then sudo xcode-select -s "$candidate"; break; fi
           done

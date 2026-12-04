@@ -152,6 +152,15 @@ struct ReceiverConfiguration {
         return result
     }
 
+    /// 极核/春风/摩托车的手机热点通常是 /24。用前三段确认手机确实已经从
+    /// 家庭网络切回车机热点，避免出现「本机 192.168.0.x → 仪表 192.168.49.1」。
+    static func isSameIPv4LAN(_ lhs: String, _ rhs: String) -> Bool {
+        let left = lhs.split(separator: ".")
+        let right = rhs.split(separator: ".")
+        guard left.count == 4, right.count == 4 else { return false }
+        return Array(left.prefix(3)) == Array(right.prefix(3))
+    }
+
     static func persistentDeviceID() -> String {
         if let existing = UserDefaults.standard.string(forKey: "receiverDeviceID") { return existing }
         var random = [UInt8](repeating: 0, count: 6)
@@ -189,6 +198,9 @@ struct ReceiverConfiguration {
                   !zeehoAddress.hasPrefix("127."), !zeehoAddress.hasPrefix("0."),
                   !zeehoAddress.hasPrefix("169.254."), UInt32(bigEndian: target.s_addr) < 0xe0000000 else {
                 throw ConfigurationError(CWL("请输入有效的极核仪表 IPv4 地址，与本机 IP 不同。"))
+            }
+            guard Self.isSameIPv4LAN(address, zeehoAddress) else {
+                throw ConfigurationError(CWL("手机当前 IP {1} 与仪表 {2} 不在同一 Wi-Fi 网段。请等待手机重新加入车机 Wi-Fi 后再启动。", [address, zeehoAddress]))
             }
         }
         if let cfmotoAddress, !cfmotoAddress.isEmpty {

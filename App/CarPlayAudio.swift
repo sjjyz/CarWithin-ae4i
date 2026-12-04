@@ -100,9 +100,12 @@ final class CarPlayAudio {
     private func receive(_ wire: Data) {
         guard active else { return }
         // CarAudio is the virtual loopback created by our own CarPlay accessory.
-        // Once it is the only route, decoded audio cannot be played on the phone.
-        // Drop that stream instead of repeatedly failing AVAudioSession setup.
-        if playbackUnavailable, onBrowserAudio == nil { return }
+        // Retry after a cooldown so connecting a Bluetooth route later can recover
+        // without restarting the whole CarPlay media session.
+        if playbackUnavailable, onBrowserAudio == nil {
+            guard ProcessInfo.processInfo.systemUptime >= retryPlaybackAt else { return }
+            playbackUnavailable = false
+        }
         var failureStage = CWL("RTP 解密")
         do {
             let packet = try cipher.receive(wire)
@@ -137,15 +140,23 @@ final class CarPlayAudio {
                 if session.category != category || session.mode != .default || session.categoryOptions != options {
                     try session.setCategory(category, mode: .default, options: options)
                 }
-                try session.setActive(true)
+                do {
+                    try session.setActive(true)
+                } catch {
+                    // iOS 16 在同一设备 CarPlay 音频流已占用 CarAudio 时，普通
+                    // playback 激活会返回 -50。尝试切到默认扬声器路由；失败时
+                    // 仍保持视频，且后续音频包会隔一段时间再试。
+                    try activateSpeakerFallback(on: session, options: options)
+                }
                 let routes = session.currentRoute.outputs
-                if !routes.isEmpty && routes.allSatisfy({ $0.portType == .carAudio }) {
-                    playbackUnavailable = true
-                    if !loggedPlaybackUnavailable {
-                        loggedPlaybackUnavailable = true
-                        onLog?(CWL("当前只有 CarPlay 车载虚拟音频路由，无法从本机扬声器或蓝牙回放；保持画面并丢弃这路音频"))
-                    }
-                    return
+                if !Self.hasSpeakerOverride, !routes.isEmpty,
+                   routes.allSatisfy({ $0.portType == .carAudio }) {
+                    try activateSpeakerFallback(on: session, options: options)
+                }
+                let finalRoutes = session.currentRoute.outputs
+                if !finalRoutes.isEmpty && finalRoutes.allSatisfy({ $0.portType == .carAudio }) {
+                    throw NSError(domain: "TDSCarKit.AudioRoute", code: -50,
+                                  userInfo: [NSLocalizedDescriptionKey: CWL("CarAudio 虚拟路由无法回放到本机音频设备")])
                 }
                 #endif
                 let engine: AVAudioEngine
@@ -198,9 +209,10 @@ final class CarPlayAudio {
         } catch {
             if failureStage == CWL("本机音频路由") {
                 playbackUnavailable = true
+                retryPlaybackAt = ProcessInfo.processInfo.systemUptime + 2.5
                 if !loggedPlaybackUnavailable {
                     loggedPlaybackUnavailable = true
-                    onLog?(CWL("本机音频路由不可用，保持画面并丢弃这路音频：{1}", [String(describing: error.localizedDescription)]))
+                    onLog?(CWL("本机音频路由暂不可用，保持画面并稍后重试：{1}", [String(describing: error.localizedDescription)]))
                 }
                 return
             }
@@ -212,6 +224,22 @@ final class CarPlayAudio {
             }
         }
     }
+
+    #if os(iOS)
+    private func activateSpeakerFallback(on session: AVAudioSession,
+                                         options: AVAudioSession.CategoryOptions) throws {
+        var fallbackOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetooth]
+        if options.contains(.mixWithOthers) { fallbackOptions.insert(.mixWithOthers) }
+        try session.setCategory(.playAndRecord, mode: .default, options: fallbackOptions)
+        try session.setActive(true)
+        try session.overrideOutputAudioPort(.speaker)
+        let outputs = session.currentRoute.outputs
+        Self.hasSpeakerOverride = !outputs.isEmpty && !outputs.allSatisfy { $0.portType == .carAudio }
+        if Self.hasSpeakerOverride {
+            onLog?(CWL("CarAudio 路由不可用，已切换到 iPhone 扬声器"))
+        }
+    }
+    #endif
     private func browserTimestamp(_ rtp: UInt32, arrival: UInt64) -> UInt64 {
         if let anchor = browserClock {
             let samples = Int64(Int32(bitPattern: rtp &- anchor.rtp))
