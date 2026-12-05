@@ -15,7 +15,7 @@ enum CarPlayAudioDeclarationMode: Int, CaseIterable, Sendable {
         switch self {
         case .full: return CWL("完整音频（稳定）")
         case .rejectMedia102: return CWL("完整声明 · 拒绝 102")
-        case .voiceOnly: return CWL("仅语音 · 无 102")
+        case .voiceOnly: return CWL("仅语音 · 无 102（推荐）")
         case .noAudio: return CWL("完全不声明音频")
         }
     }

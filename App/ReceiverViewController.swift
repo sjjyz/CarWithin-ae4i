@@ -483,7 +483,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let overviewBluetoothKeyLabel = UILabel()
     private let homePreviewPlaceholder = UILabel()
     private let vehicleSwitchButton = UIButton(type: .system)
-    private let homeAboutButton = UIButton(type: .system)
+    private let homeBleWakeButton = UIButton(type: .system)
     private let homeSettingsButton = UIButton(type: .system)
     private let homeUsageCard = UIStackView()
     private let homePreviewCaption = UILabel()
@@ -1806,6 +1806,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         homeStartButton.configuration?.imagePadding = 8
         homeStartButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 11, leading: 18, bottom: 11, trailing: 18)
 
+        homeBleWakeButton.configuration = .tinted()
+        homeBleWakeButton.configuration?.title = CWL("BLE 唤醒")
+        homeBleWakeButton.configuration?.baseForegroundColor = .systemBlue
+        homeBleWakeButton.configuration?.cornerStyle = .large
+        homeBleWakeButton.configuration?.image = UIImage(systemName: "bolt.horizontal.circle.fill")
+        homeBleWakeButton.configuration?.imagePadding = 8
+        homeBleWakeButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 11, leading: 18, bottom: 11, trailing: 18)
+        homeBleWakeButton.addTarget(self, action: #selector(wakeBleFromHome), for: .touchUpInside)
+
         homeTestButton.configuration = .tinted()
         homeTestButton.configuration?.title = CWL("测试投屏")
         homeTestButton.configuration?.baseForegroundColor = .systemTeal
@@ -1816,22 +1825,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         homeStartRow.spacing = 10
         homeStartRow.distribution = .fillEqually
         homeStartRow.addArrangedSubview(homeStartButton)
-        homeStartRow.addArrangedSubview(homeTestButton)
+        homeStartRow.addArrangedSubview(homeBleWakeButton)
 
-        for (button, title, action) in [
-            (homeAboutButton, CWL("关于"), #selector(showAboutFromHome)),
-            (homeSettingsButton, CWL("设置"), #selector(showSettingsFromHome))
-        ] {
-            button.configuration = .tinted()
-            button.configuration?.title = title
-            button.configuration?.cornerStyle = .large
-            button.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
-            button.addTarget(self, action: action, for: .touchUpInside)
-        }
+        homeSettingsButton.configuration = .tinted()
+        homeSettingsButton.configuration?.title = CWL("设置")
+        homeSettingsButton.configuration?.cornerStyle = .large
+        homeSettingsButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
+        homeSettingsButton.addTarget(self, action: #selector(showSettingsFromHome), for: .touchUpInside)
         homeActionRow.axis = .horizontal
         homeActionRow.spacing = 12
         homeActionRow.distribution = .fillEqually
-        homeActionRow.addArrangedSubview(homeAboutButton)
+        homeActionRow.addArrangedSubview(homeTestButton)
         homeActionRow.addArrangedSubview(homeSettingsButton)
 
         homeUsageCard.axis = .vertical
@@ -1862,7 +1866,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             CWL("1. 手机连仪表 Wi-Fi，在「Wi-Fi 与网络」里选中同名网络。"),
             CWL("2. 在「蓝牙预设」里扫描并绑定仪表蓝牙。"),
             CWL("3. 首页 WiFi/蓝牙都显示已连接后，点「启动投屏」。"),
-            CWL("4. 画面在仪表显示；声音从 iPhone 或蓝牙输出，仪表无声音。"),
+            CWL("4. 画面在仪表显示；声音在官方 App 选「车机多媒体」走车机，选「手机」走手机扬声器或蓝牙。"),
             CWL("5. 停止点「停止投屏」；失败可在「关于」导出诊断。"),
             CWL("6. 车型显示未知、或切换后仍不匹配时，请到「关于」导出车辆信息，便于补充车型。")
         ]
@@ -1914,9 +1918,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         (settingsNavigation ?? self).present(controller, animated: true)
     }
 
-    @objc private func showAboutFromHome() {
-        let controller = UINavigationController(rootViewController: aboutPage())
-        (settingsNavigation ?? self).present(controller, animated: true)
+    @objc private func wakeBleFromHome() {
+        guard !zeehoProximityWakeInFlight else {
+            log(CWL("BLE 唤醒正在进行，忽略重复请求"))
+            return
+        }
+        log(CWL("主界面：BLE 唤醒（只解锁 10930，不启动投屏）"))
+        startZeehoBleWake(startProjectionWhenReady: false)
     }
 
     @objc private func showSettingsFromHome() {
@@ -1933,6 +1941,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             homeStartButton.isEnabled = false
             homeTestButton.configuration?.title = CWL("停止测试")
             homeTestButton.isEnabled = true
+            homeBleWakeButton.configuration?.title = CWL("BLE 唤醒")
+            homeBleWakeButton.isEnabled = !zeehoProximityWakeInFlight
             return
         }
         let runningState = running
@@ -1954,6 +1964,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         homeStartButton.configuration?.image = UIImage(systemName: runningState ? "stop.fill" : "play.fill")
         homeTestButton.configuration?.title = CWL("测试投屏")
         homeTestButton.isEnabled = outputMode.zeehoProfile != nil && !runningState
+        homeBleWakeButton.configuration?.title = zeehoProximityWakeInFlight ? CWL("唤醒中…") : CWL("BLE 唤醒")
+        homeBleWakeButton.isEnabled = !zeehoProximityWakeInFlight
     }
 
     private var showsUnifiedHome: Bool {
@@ -2444,7 +2456,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             return
         }
         let transportFailure = ["TCP10930", "TCP10922", "仪表会话已关闭",
-                                "接收仪表数据", "等待视频拉帧"]
+                                "接收仪表数据", "发送仪表数据", "仪表连接超时", "等待视频拉帧"]
             .contains { message.contains($0) }
         if transportFailure {
             log(CWL("识别为传输层中断，不切换媒体组合，自动重连"))
@@ -4148,6 +4160,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
               !zeehoStaleSessionRebuildScheduled else { return }
         zeehoStaleSessionRebuild?.cancel()
         zeehoStaleSessionRebuildScheduled = true
+        log(CWL("10922 已就绪但 10711/10710 未建立：3.5 秒后自动重建一次，请先不要停止投屏"))
+        updateZeehoStatus(CWL("等待仪表媒体端口，3.5 秒后自动重建一次"))
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.running, !self.outputConnected else { return }
             self.zeehoStaleSessionRebuildScheduled = false
@@ -5101,9 +5115,9 @@ extension ReceiverViewController {
                 }) {
                     VehicleAutoStartSettingsController(title: CWL("蓝牙预设"))
                 })
+            connection.append(.page(CWL("极核 BLE 唤醒"), icon: ("bolt.horizontal.circle.fill", .systemBlue), detail: { [unowned self] in self.zeehoBleWakeDetail() }) { [unowned self] in self.zeehoBleWakePage() })
             connection.append(.page(CWL("输出设置"), icon: ("slider.horizontal.3", .systemGray)) { [unowned self] in self.headUnitPage() })
             connection.append(.page(CWL("后台保活"), icon: ("bolt.shield.fill", .systemOrange), detail: { [unowned self] in self.backgroundSurvivalDetail() }) { [unowned self] in self.backgroundPage() })
-            connection.append(.page(CWL("极核 BLE 唤醒"), icon: ("bolt.horizontal.circle.fill", .systemBlue), detail: { [unowned self] in self.zeehoBleWakeDetail() }) { [unowned self] in self.zeehoBleWakePage() })
             connection.append(.page(CWL("把件按键"), icon: ("dpad.fill", .systemPurple), detail: { CWL("上下/确认/返回/*") }) { ZeehoKeySettingsController() })
             connection.append(.page(CWL("屏幕启动诊断"), icon: ("waveform.path.ecg", .systemRed)) { [unowned self] in self.zeehoScreenProbePage() })
             if outputMode == .browser {
@@ -5312,14 +5326,14 @@ extension ReceiverViewController {
                     ? CWL("更改在下次启动 CarPlay 时生效。使用 Wi-Fi 伴音时，通话和 Siri 留在 iPhone。")
                     : CWL("打开局域网接收页后可使用 Wi-Fi 伴音。更改在下次启动 CarPlay 时生效。")
             } else {
-                footer = CWL("极核仪表只听 CarPlay 画面。实验模式：完整音频最稳；拒绝 102 或仅语音会保留车机蓝牙音乐，但可能使 CarPlay 无法建立；完全不声明音频风险最高。每次更改后需重新启动投屏。")
+                footer = CWL("AE4i Pro+ 推荐「仅语音 · 无 102」：CarPlay 只投视频，声音由官方 App 的车机多媒体或手机/蓝牙独立播放。其余三档仅作实验，可能抢占 A2DP 或导致会话不稳定；每次更改后需重新启动投屏。")
             }
             return [
                 SettingsSection(footer: footer, rows),
                 SettingsSection(footer: CWL("当前声音路由与耳机选择。"), [
                     .info("当前声音路由", audioRouteDescription),
                     .control("CarPlay声音优先蓝牙A2DP", icon: ("headphones", .systemTeal), carPlayAudioA2DPFirstSwitch),
-                    .control("CarPlay音频声明（实验）", icon: ("waveform.path", .systemPurple), carPlayAudioDeclarationControl),
+                    .control("CarPlay 音频声明（推荐仅语音）", icon: ("waveform.path", .systemPurple), carPlayAudioDeclarationControl),
                     .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
                 ])
             ]
@@ -6178,10 +6192,10 @@ extension ReceiverViewController {
             if self.zeehoWakeStatus.text?.isEmpty != false {
                 self.zeehoWakeStatus.text = ZeehoWakeStore.load() == nil
                     ? CWL("先登录极核账号获取这台车的唤醒密钥；只需一次。")
-                    : CWL("密钥已保存。关闭官方 App，点「BLE 唤醒并启动投屏」。")
+                    : CWL("密钥已保存。关闭官方 App，点「BLE 唤醒」。")
             }
             return [
-                SettingsSection(footer: CWL("通过极核账号取这台车的 BLE 唤醒密钥（encryptValue/key），再连 K1/K2 完成 0x5A→0x5D 握手，解锁 10930。自动唤醒只解锁 10930，不会启动投屏；点主界面「启动投屏」后才会一键建立媒体会话。唤醒期间保持 BLE 连接，官方 App 必须先退出。"), [
+                SettingsSection(footer: CWL("通过极核账号取这台车的 BLE 唤醒密钥（encryptValue/key），再连 K1/K2 完成 0x5A→0x5D 握手，解锁 10930。设置页和主界面的「BLE 唤醒」都只解锁 10930，不会启动投屏；解锁后再点主界面「启动投屏」建立媒体会话。唤醒期间保持 BLE 连接，官方 App 必须先退出。"), [
                     .action(CWL("粘贴 ZH1 唤醒码"), icon: ("doc.on.clipboard.fill", .systemGreen)) { [unowned self] in
                         self.presentZeehoWakeCodeImport()
                     },
@@ -6191,11 +6205,8 @@ extension ReceiverViewController {
                     .action(CWL("登录极核账号 / 获取唤醒密钥"), icon: ("person.crop.circle.badge.checkmark", .systemBlue)) { [unowned self] in
                         self.presentZeehoWakeLogin()
                     },
-                    .action(CWL("BLE 唤醒并启动投屏"), icon: ("bolt.horizontal.circle.fill", .systemBlue)) { [unowned self] in
-                        self.startZeehoBleWake(startProjectionWhenReady: true)
-                    },
-                    .action(CWL("导出 BLE 唤醒持久日志"), icon: ("square.and.arrow.up", .systemOrange)) { [unowned self] in
-                        self.exportZeehoBleTrace()
+                    .action(CWL("BLE 唤醒"), icon: ("bolt.horizontal.circle.fill", .systemBlue)) { [unowned self] in
+                        self.startZeehoBleWake(startProjectionWhenReady: false)
                     },
                     .control(CWL("蓝牙出现时自动解锁 10930"), icon: ("dot.radiowaves.left.and.right", .systemTeal), self.zeehoWakeAutoStart),
                     .info(CWL("密钥状态"), ZeehoWakeStore.load() == nil ? CWL("未获取") : CWL("已保存")),
@@ -6204,32 +6215,6 @@ extension ReceiverViewController {
                 ])
             ]
         }
-    }
-
-    private func exportZeehoBleTrace() {
-        let trace = ZeehoBleWakeTrace.read()
-        guard !trace.isEmpty else {
-            alert(CWL("没有 BLE 日志"), CWL("先点一次「BLE 唤醒并启动投屏」，再回来导出。"))
-            return
-        }
-        let stamp = DateFormatter()
-        stamp.dateFormat = "yyyyMMdd-HHmmss"
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ble-wake-trace-\(stamp.string(from: Date())).txt")
-        do {
-            try trace.write(to: url, atomically: true, encoding: .utf8)
-        } catch {
-            alert(CWL("导出失败"), error.localizedDescription)
-            return
-        }
-        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        sheet.popoverPresentationController?.sourceView = view
-        sheet.popoverPresentationController?.sourceRect = CGRect(
-            x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1
-        )
-        var presenter: UIViewController = self
-        while let next = presenter.presentedViewController { presenter = next }
-        presenter.present(sheet, animated: true)
     }
 
     private func presentZeehoWakeCodeImport() {
@@ -6257,7 +6242,7 @@ extension ReceiverViewController {
                 )
                 self.zeehoWakeStatus.text = CWL("ZH1 导入成功，密钥已保存。")
                 self.reloadVisibleSettings()
-                self.alert(CWL("导入成功"), CWL("现在可以关闭官方 App，再点「BLE 唤醒并启动投屏」。"))
+                self.alert(CWL("导入成功"), CWL("现在可以关闭官方 App，再点「BLE 唤醒」。"))
             } catch {
                 self.alert(CWL("ZH1 导入失败"), error.localizedDescription)
             }
@@ -6391,9 +6376,9 @@ extension ReceiverViewController {
                             return
                         }
                         ZeehoWakeStore.save(token: material.token, key: material.key, hmiAddress: material.hmiAddress)
-                        self.zeehoWakeStatus.text = CWL("密钥已保存（{1}），可以点「BLE 唤醒并启动投屏」。", [vehicle.name])
+                        self.zeehoWakeStatus.text = CWL("密钥已保存（{1}），可以点「BLE 唤醒」。", [vehicle.name])
                         self.reloadVisibleSettings()
-                        self.alert(CWL("已获取密钥"), CWL("已保存 {1} 的唤醒密钥。关闭官方 App 后，点「BLE 唤醒并启动投屏」。", [vehicle.name]))
+                        self.alert(CWL("已获取密钥"), CWL("已保存 {1} 的唤醒密钥。关闭官方 App 后，点「BLE 唤醒」；解锁后再点「启动投屏」。", [vehicle.name]))
                     case .failure(let error):
                         self.zeehoWakeStatus.text = CWL("读取车辆详情失败：") + error.localizedDescription
                         self.alert(CWL("读取失败"), error.localizedDescription)
@@ -6486,7 +6471,7 @@ extension ReceiverViewController {
             return
         }
         zeehoProximityWakeInFlight = true
-        ZeehoBleWakeTrace.append("===== 启动 BLE 唤醒 · HMI \(material.hmiAddress ?? "-") =====")
+        log(CWL("启动 BLE 唤醒 · HMI {1}", [material.hmiAddress ?? "-"]))
         zeehoBleWake?.stop()
         let snapshot = VehicleAutoStartManager.shared.snapshot
         let boundName = (snapshot.boundBLEName ?? "").uppercased()
@@ -6520,9 +6505,12 @@ extension ReceiverViewController {
                 }
                 return
             }
-            if startProjectionWhenReady || self.zeehoWakeAutoStart.isOn {
+            if startProjectionWhenReady {
                 self.zeehoStaleSessionRebuildAttempted = false
                 self.startProjectionAfterBleWake()
+            } else {
+                self.zeehoWakeStatus.text = CWL("BLE 唤醒成功，10930 已解锁；点主界面「启动投屏」。")
+                self.log(CWL("BLE 唤醒完成，未自动启动投屏"))
             }
         }
         wake.onFailure = { [weak self] reason in
@@ -7050,9 +7038,7 @@ extension ReceiverViewController {
     fileprivate func exportDiagnosticLog() {
         let header = CWL("CarWithin {1}（{2}）日志", [Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "-",
                                                       Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "-"])
-        let content = header
-            + "\n" + lines.joined(separator: "\n")
-            + "\n\n===== BLE 唤醒持久日志 =====\n" + ZeehoBleWakeTrace.read()
+        let content = header + "\n" + lines.joined(separator: "\n")
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("CarWithin-diagnostics.txt")
         do {
             try content.write(to: url, atomically: true, encoding: .utf8)
@@ -7142,7 +7128,6 @@ extension ReceiverViewController {
         """
         let content = head
             + "\n===== 诊断日志 =====\n" + lines.joined(separator: "\n")
-            + "\n\n===== BLE 唤醒持久日志 =====\n" + ZeehoBleWakeTrace.read()
             + "\n\n===== 最近一次协议抓包 =====\n" + traceText
         let stamp = DateFormatter()
         stamp.dateFormat = "yyyyMMdd-HHmmss"
@@ -7254,6 +7239,12 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.21（极核专版）"), [
+                    (CWL("音频定版"), CWL("实测确认「仅语音 · 无 102」最适合 AE4i Pro+：CarPlay 只走视频，声音由官方 App 的车机多媒体或手机/蓝牙独立播放；该档标记为推荐，其余三档保留为实验")),
+                    (CWL("连接修复"), CWL("把「发送仪表数据 / 仪表连接超时」归为传输中断，不再误判成无首帧并切换媒体组合；10922 已连但媒体端口未建立时提示 3.5 秒后自动重建，请先不要手动停止")),
+                    (CWL("界面"), CWL("设置里的「极核 BLE 唤醒」移到「蓝牙预设」下一项；主界面新增「BLE 唤醒」与「启动投屏」并排，「测试投屏」移到原「关于」位置，主界面取消「关于」")),
+                    (CWL("BLE"), CWL("设置页只保留「BLE 唤醒」，不再从唤醒入口启动投屏；BLE 唤醒日志直接写入总诊断日志，取消独立持久日志导出"))
+                ]),
                 changelogSection(CWL("1.5.20（极核专版）"), [
                     (CWL("自适应"), CWL("修复已保存「旧栈 H.264」时启动直接判定三组全失败的问题：现在会环形绕回新栈 H.264 / 新栈 JPEG 逐组尝试，并记录本次真正试过的组合")),
                     (CWL("会话恢复"), CWL("上次投屏成功过但再次启动只有媒体协商、没有首帧时，识别为仪表残留上一轮会话，引导关闭再打开 Wi‑Fi；恢复后自动重试旧栈 H.264")),
@@ -7934,38 +7925,6 @@ enum ZeehoWakeStore {
     }
 }
 
-private enum ZeehoBleWakeTrace {
-    private static let lock = NSLock()
-
-    private static var url: URL? {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("ble-wake-trace.log")
-    }
-
-    static func append(_ message: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let url else { return }
-        let stamp = ISO8601DateFormatter().string(from: Date())
-        let data = Data("[\(stamp)] \(message)\n".utf8)
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil)
-        }
-        guard let handle = try? FileHandle(forWritingTo: url) else { return }
-        defer { try? handle.close() }
-        try? handle.seekToEnd()
-        try? handle.write(contentsOf: data)
-        try? handle.synchronize()
-    }
-
-    static func read() -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let url, let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
-        return text
-    }
-}
-
 /// 独立监视 K1/K2 的 BLE 广播与连接状态。只观察，不绑定、不连接，
 /// 因此不会改变现有蓝牙预设，也不会和唤醒用的 Central 争夺连接。
 final class ZeehoBLENodeMonitor: NSObject, CBCentralManagerDelegate {
@@ -8139,7 +8098,6 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     }
 
     private func report(_ message: String) {
-        ZeehoBleWakeTrace.append(message)
         onLog?(message)
     }
 
@@ -8274,10 +8232,6 @@ final class ZeehoBleWake: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         if let error { fail("读取通知失败：\(error.localizedDescription)"); return }
         guard let value = characteristic.value else { return }
-        let shortHex = value.count <= 16
-            ? " · " + value.map { String(format: "%02x", $0) }.joined()
-            : ""
-        ZeehoBleWakeTrace.append("收到 BLE 通知 \(value.count) 字节\(shortHex)")
         onLog?("BLE 通知 \(value.count) 字节：" + value.map { String(format: "%02x", $0) }.joined())
         buffer.append(contentsOf: value)
         processFrames()
