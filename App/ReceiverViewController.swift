@@ -258,9 +258,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     var negotiationWatchdog: DispatchWorkItem?
     /// 极核「全系自适应」：当前正在尝试的组合下标（0..<ZeehoAdaptiveCombo.allCases.count）。
     var zeehoAdaptiveAttemptIndex = 0
+    /// 本次启动已经真正尝试过的组合；保存的组合可能正好是最后一组，必须绕回前面继续试。
+    var zeehoAdaptiveTriedIndices: [Int] = []
     /// 防止失败通知与看门狗同时推进组合，导致跳过某一组。
     var zeehoAdaptiveAdvancing = false
     static let zeehoAdaptiveBestComboKey = "zeehoAdaptiveBestCombo"
+    /// 最近一次成功出首帧的时间，用于识别“上次成功后仪表残留媒体会话”。
+    static let zeehoLastFirstFrameAtKey = "zeehoLastFirstFrameAt"
     /// 自适应档（全系/一代/二代）自动匹配的源画布尺寸；nil = 用 profile 默认。
     var zeehoAdaptiveSourceSize: InstrumentFrameSize?
     /// 本次会话是否已自动匹配过源画布（防反复重启）。
@@ -2123,6 +2127,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         zeehoDisplayModel = mode == .model ? model : nil
         zeehoAdaptiveSourceSize = zeehoSourcePreset
         zeehoAdaptiveAttemptIndex = 0
+        zeehoAdaptiveTriedIndices = [0]
         zeehoAdaptiveAutoMatched = zeehoSourcePreset != nil && mode != .adaptive
         if let index = HeadUnitOutput.menuOrder.firstIndex(of: .zeehoAdaptive), outputMode != .zeehoAdaptive {
             headUnitOutput.selectedSegmentIndex = index
@@ -2415,6 +2420,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             zeehoStartMode = .adaptive
             zeehoDisplayModel = nil
             zeehoAdaptiveAttemptIndex = ZeehoAdaptiveCombo.legacyH264.rawValue
+            if !zeehoAdaptiveTriedIndices.contains(ZeehoAdaptiveCombo.legacyH264.rawValue) {
+                zeehoAdaptiveTriedIndices.append(ZeehoAdaptiveCombo.legacyH264.rawValue)
+            }
             UserDefaults.standard.set(
                 ZeehoAdaptiveCombo.legacyH264.rawValue,
                 forKey: Self.zeehoAdaptiveBestComboKey
@@ -2771,21 +2779,41 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         guard outputMode == .zeehoAdaptive, zeehoStartMode == .adaptive, !zeehoAdaptiveAdvancing,
               !testingCasting, !zeehoTestRunning, zeehoTestGroupIndex == nil else { return }
         let combos = ZeehoAdaptiveCombo.allCases
-        let nextIndex = zeehoAdaptiveAttemptIndex + 1
-        guard nextIndex < combos.count else {
+        if !zeehoAdaptiveTriedIndices.contains(zeehoAdaptiveAttemptIndex) {
+            zeehoAdaptiveTriedIndices.append(zeehoAdaptiveAttemptIndex)
+        }
+        // 保存的最好组合可能就是最后一组：必须环形绕回前面，不能直接判定全部失败。
+        let nextIndex = (1...combos.count)
+            .map { (zeehoAdaptiveAttemptIndex + $0) % combos.count }
+            .first { !zeehoAdaptiveTriedIndices.contains($0) }
+        guard let nextIndex else {
             zeehoAdaptiveAttemptIndex = 0
-            let text = CWL("全系自适应：{1} 组组合（{2}）都没出首帧，该仪表不在已知组合内。已保留最后一份抓包，可在「关于」里查看。",
-                           [String(combos.count), combos.map(\.title).joined(separator: " / ")])
+            let tried = zeehoAdaptiveTriedIndices
+                .filter { combos.indices.contains($0) }
+                .map { combos[$0].title }
+                .joined(separator: " / ")
+            let text = CWL("全系自适应：本次已实际尝试 {1} 组组合（{2}），都没有出首帧。已保留最后一份抓包，可在「关于」里查看。",
+                           [String(zeehoAdaptiveTriedIndices.count), tried])
             log(text)
-            updateZeehoStatus(CWL("该仪表不在已知组合内"))
-            stop()
+            updateZeehoStatus(CWL("已尝试全部组合仍未出首帧"))
+            let lastFrame = UserDefaults.standard.double(forKey: Self.zeehoLastFirstFrameAtKey)
+            let recentlyWorked = lastFrame > 0 && Date().timeIntervalSince1970 - lastFrame < 30 * 60
+            if recentlyWorked {
+                // 这台仪表上一次已经成功出过画面：更像停止后残留了媒体会话，
+                // 引导复位 Wi‑Fi，并在恢复后自动重试旧栈 H.264。
+                beginVehicleWiFiResetRecovery(CWL("上次投屏成功后，仪表保留了上一轮媒体会话（协商通过但没有首帧）"))
+                if !awaitingVehicleWiFiReset { stop() }
+            } else {
+                stop()
+            }
             return
         }
         zeehoAdaptiveAdvancing = true
         zeehoAdaptiveAttemptIndex = nextIndex
+        zeehoAdaptiveTriedIndices.append(nextIndex)
         let combo = combos[nextIndex]
         log(CWL("全系自适应：第 {1}/{2} 组未出首帧，改用「{3}」重试",
-                [String(nextIndex + 1), String(combos.count), combo.title]))
+                [String(zeehoAdaptiveTriedIndices.count), String(combos.count), combo.title]))
         stop()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self else { return }
@@ -2849,6 +2877,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         outputConnected = true
         refreshInlinePreview()
         refreshHomeHeaderAndButtons()
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.zeehoLastFirstFrameAtKey)
         if outputMode == .zeehoAdaptive, zeehoTestGroupIndex == nil, !zeehoTestRunning {
             saveZeehoAdaptiveCombo()
             zeehoAdaptiveAdvancing = false
@@ -3691,6 +3720,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             didTryLegacyFallback = false
             if outputMode == .zeehoAdaptive, zeehoTestGroupIndex == nil {
                 zeehoAdaptiveAttemptIndex = savedZeehoAdaptiveComboIndex() ?? 0
+                zeehoAdaptiveTriedIndices = [zeehoAdaptiveAttemptIndex]
             }
             // 手动启动：允许重新做一次源画布自动匹配（匹配尺寸保留，切换到的目标一致时不会重启）。
             zeehoAdaptiveAutoMatched = false
@@ -3902,6 +3932,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.vehicleWiFiResetGeneration = UUID()
             if self.outputMode == .zeehoAdaptive {
                 self.zeehoAdaptiveAttemptIndex = ZeehoAdaptiveCombo.legacyH264.rawValue
+                self.zeehoAdaptiveTriedIndices = [ZeehoAdaptiveCombo.legacyH264.rawValue]
                 UserDefaults.standard.set(
                     ZeehoAdaptiveCombo.legacyH264.rawValue,
                     forKey: Self.zeehoAdaptiveBestComboKey
@@ -7223,6 +7254,11 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.20（极核专版）"), [
+                    (CWL("自适应"), CWL("修复已保存「旧栈 H.264」时启动直接判定三组全失败的问题：现在会环形绕回新栈 H.264 / 新栈 JPEG 逐组尝试，并记录本次真正试过的组合")),
+                    (CWL("会话恢复"), CWL("上次投屏成功过但再次启动只有媒体协商、没有首帧时，识别为仪表残留上一轮会话，引导关闭再打开 Wi‑Fi；恢复后自动重试旧栈 H.264")),
+                    (CWL("音频结论"), CWL("实测「仅语音 · 无 102」首次投屏时视频正常且手机音乐继续播放；后续失败由仪表会话残留引起，与四档音频声明无关"))
+                ]),
                 changelogSection(CWL("1.5.19（极核专版）"), [
                     (CWL("音频实验"), CWL("新增 CarPlay 音频声明模式：完整音频 / 完整声明拒绝 102 / 仅语音无 102 / 完全不声明音频。默认仅语音无 102，用于验证视频是否继续、车机蓝牙 A2DP 是否保留")),
                     (CWL("诊断"), CWL("启动日志记录当前音频声明模式与是否启用音频；拒绝 102 时单独记录"))
