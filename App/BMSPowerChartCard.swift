@@ -13,7 +13,8 @@ enum BMSPowerChartCard {
     static let updateInterval: TimeInterval = 0.5
     /// 判定数据断流的阈值：蚂蚁前台 0.25 秒轮询、后台约 3 秒，取 4 秒兜底
     static let staleThreshold: TimeInterval = 4
-    static let bitmapSize = CGSize(width: 640, height: 150)
+    /// 位图尺寸：宽度为原 640 的三分之二（427），高度不变——显示尺寸同步压缩，视觉高度保持
+    static let bitmapSize = CGSize(width: 427, height: 150)
 
     /// 设置开关持久化（默认开启；关闭后回退到原文本卡片）
     static var isEnabled: Bool {

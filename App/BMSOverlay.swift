@@ -127,7 +127,7 @@ final class BMSOverlayPresenter {
                 : imageView.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 6),
             imageView.widthAnchor.constraint(equalTo: surface.widthAnchor, multiplier: CGFloat(configuration.size.widthFraction)),
             imageView.heightAnchor.constraint(equalTo: imageView.widthAnchor,
-                multiplier: CGFloat(chart ? 150 : (lineCount == 1 ? 72 : 122)) / 640),
+                multiplier: CGFloat(chart ? 150 : (lineCount == 1 ? 72 : 122)) / 427),
             configuration.position.isAtTop
                 ? imageView.topAnchor.constraint(equalTo: surface.topAnchor, constant: 6)
                 : imageView.bottomAnchor.constraint(equalTo: surface.bottomAnchor, constant: -6)
@@ -137,7 +137,7 @@ final class BMSOverlayPresenter {
 
     private static func render(_ text: String, alarm: Bool, background: ANTBMSCardConfiguration.Background) -> CGImage? {
         let lineCount = min(2, text.components(separatedBy: "\n").count)
-        let size = CGSize(width: 640, height: lineCount == 1 ? 72 : 122)
+        let size = CGSize(width: 427, height: lineCount == 1 ? 72 : 122)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         return UIGraphicsImageRenderer(size: size, format: format).image { _ in
@@ -149,8 +149,8 @@ final class BMSOverlayPresenter {
             for (index, line) in text.components(separatedBy: "\n").prefix(2).enumerated() {
                 let baseFont = UIFont.monospacedDigitSystemFont(ofSize: 36, weight: .semibold)
                 let width = (line as NSString).size(withAttributes: [.font: baseFont]).width
-                let font = UIFont.monospacedDigitSystemFont(ofSize: min(36, max(18, 36 * 604 / max(1, width))), weight: .semibold)
-                (line as NSString).draw(in: CGRect(x: 18, y: CGFloat(12 + index * 50), width: 604, height: 48), withAttributes: [
+                let font = UIFont.monospacedDigitSystemFont(ofSize: min(36, max(16, 36 * 402 / max(1, width))), weight: .semibold)
+                (line as NSString).draw(in: CGRect(x: 18, y: CGFloat(12 + index * 50), width: 402, height: 48), withAttributes: [
                     .font: font, .foregroundColor: color, .paragraphStyle: paragraph
                 ])
             }
