@@ -17,10 +17,17 @@ on:
         options:
           - macos-26
           - macos-15-intel
+  # 无 Mac / 无法访问 api.github.com 时，更新 .github/build-trigger 即自动出包；
+  # 平时推送代码不会触发构建。
+  push:
+    branches:
+      - "**"
+    paths:
+      - ".github/build-trigger"
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 60
     steps:
       - name: Checkout
