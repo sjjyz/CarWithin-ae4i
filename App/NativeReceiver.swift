@@ -103,6 +103,7 @@ final class NativeReceiver {
     var onVideoOutputState: ((String) -> Void)?
     var onFailure: (() -> Void)?
     var onBMSFallback: ((String) -> Void)?
+    var onMediaSourceLost: ((String) -> Void)?
 
     /// BMS updates are serialized with output startup; CoreGraphics images are
     /// immutable and reused by the instrument encoder until the next update.
@@ -547,6 +548,9 @@ final class NativeReceiver {
                 let media = CarPlayMediaSession(queue: queue, secret: secret, peerAddress: state.peerAddress,
                                                 audioEnabled: audioEnabled, hevc: configuration.videoCodec == .h265)
                 media.onLog = { [weak self] in self?.log($0) }
+                media.onSourceChannelsClosed = { [weak self] reason in
+                    DispatchQueue.main.async { self?.onMediaSourceLost?(reason) }
+                }
                 if configuration.browserAudio {
                     media.onBrowserAudio = { [weak self] stream, buffer, stamp in
                         self?.videoOutput.appendAudio(buffer, stream: stream, stamp: stamp)

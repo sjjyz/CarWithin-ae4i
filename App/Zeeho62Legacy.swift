@@ -88,6 +88,7 @@ enum Zeeho62Legacy {
             private let onFrameSent: (() -> Void)?
             private let onBMSFallback: ((String) -> Void)?
             private var bmsOverlay: CIImage?
+            private var bmsCGImage: CGImage?
             private var bmsConfiguration = ANTBMSCardConfiguration()
             private var bmsFallbackTriggered = false
             private var compositionPool: CVPixelBufferPool?
@@ -97,10 +98,12 @@ enum Zeeho62Legacy {
             func setBMSOverlay(_ image: CGImage?, configuration: ANTBMSCardConfiguration) {
                 guard !bmsFallbackTriggered else {
                     bmsOverlay = nil
+                    bmsCGImage = nil
                     bmsConfiguration = configuration
                     return
                 }
                 let wasShowingBMS = bmsOverlay != nil
+                bmsCGImage = image
                 bmsOverlay = image.map { CIImage(cgImage: $0) }
                 bmsConfiguration = configuration
                 if image != nil, !wasShowingBMS {
@@ -379,6 +382,10 @@ enum Zeeho62Legacy {
             private func fittedImage(_ image: CVPixelBuffer) throws -> CVPixelBuffer {
                 let width = connection.outputDimensions.width, height = connection.outputDimensions.height
                 if bmsOverlay == nil, CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height { return image }
+                if CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height,
+                   drawBMSDirectly(on: image) {
+                    return image
+                }
                 let buffer = try nextCompositionBuffer(width: width, height: height)
                 let source = CIImage(cvPixelBuffer: image)
                 let bounds = CGRect(x: 0, y: 0, width: width, height: height)
@@ -401,6 +408,50 @@ enum Zeeho62Legacy {
                 )
                 compositor.render(composited, to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
                 return buffer
+            }
+
+            /// The AE4i decoder already returns the exact output size. Drawing the
+            /// small BMS bitmap into that BGRA surface avoids rendering a second
+            /// full 2048×968 frame through Core Image on every request.
+            private func drawBMSDirectly(on image: CVPixelBuffer) -> Bool {
+                guard let overlay = bmsCGImage else { return false }
+                guard CVPixelBufferLockBaseAddress(image, []) == kCVReturnSuccess else { return false }
+                defer { CVPixelBufferUnlockBaseAddress(image, []) }
+                guard let base = CVPixelBufferGetBaseAddress(image) else { return false }
+                let width = CVPixelBufferGetWidth(image)
+                let height = CVPixelBufferGetHeight(image)
+                let bitmap = CGBitmapInfo.byteOrder32Little.rawValue
+                    | CGImageAlphaInfo.premultipliedFirst.rawValue
+                guard let context = CGContext(
+                    data: base,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: CVPixelBufferGetBytesPerRow(image),
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: bitmap
+                ) else { return false }
+                let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+                let margin = max(6, bounds.width * 0.007)
+                let targetWidth = bounds.width * CGFloat(bmsConfiguration.size.widthFraction)
+                let scale = min(targetWidth / CGFloat(overlay.width),
+                                max(1, bounds.height - margin * 2) / CGFloat(overlay.height))
+                let drawWidth = CGFloat(overlay.width) * scale
+                let drawHeight = CGFloat(overlay.height) * scale
+                let x = bmsConfiguration.position.isAtRight
+                    ? bounds.maxX - margin - drawWidth
+                    : bounds.minX + margin
+                let top = bmsConfiguration.position.isAtTop
+                    ? bounds.maxY - margin
+                    : bounds.minY + margin + drawHeight
+                context.saveGState()
+                // CVPixelBuffer rows start at the top; convert to top-left drawing.
+                context.translateBy(x: 0, y: bounds.height)
+                context.scaleBy(x: 1, y: -1)
+                context.interpolationQuality = .medium
+                context.draw(overlay, in: CGRect(x: x, y: bounds.height - top, width: drawWidth, height: drawHeight))
+                context.restoreGState()
+                return true
             }
 
             private func nextCompositionBuffer(width: Int, height: Int) throws -> CVPixelBuffer {
@@ -476,6 +527,7 @@ enum Zeeho62Legacy {
                 guard bmsOverlay != nil, !bmsFallbackTriggered else { return }
                 bmsFallbackTriggered = true
                 bmsOverlay = nil
+                bmsCGImage = nil
                 compositionPool = nil
                 slowBMSFrames = 0
                 onLog(CWL("极核 BMS 保护：{1}；已自动隐藏 BMS 卡片并继续纯 CarPlay 画面", [reason]))

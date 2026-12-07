@@ -1167,6 +1167,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         receiver.onBMSFallback = { [weak self] reason in
             self?.antBMS.suppressCardAfterProjectionFailure(reason)
         }
+        receiver.onMediaSourceLost = { [weak self] reason in
+            self?.handleLocalCarPlaySourceLost(reason)
+        }
         antBMS.attach(to: videoSurface)
         videoSurface.onLog = { [weak self] in self?.log($0) }
         videoSurface.onKeyframeNeeded = { [weak self] reason in
@@ -1558,6 +1561,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         if #unavailable(iOS 17.0) { applyAppearance() }
+    }
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        guard running else { return }
+        log(CWL("系统内存警告：优先保护 CarPlay，隐藏 BMS 卡片"))
+        antBMS.suppressCardAfterProjectionFailure(CWL("系统内存警告"))
     }
     /// Sends the wanted day/night state; the receiver keeps it for the next session too.
     private func applyAppearance() {
@@ -3666,6 +3675,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         UIApplication.shared.endBackgroundTask(task)
     }
 
+    private func handleLocalCarPlaySourceLost(_ reason: String) {
+        guard running, modeControl.selectedSegmentIndex == 1, !restartingAutomatically else { return }
+        guard autoRestarts < 2 else {
+            log(CWL("本机 CarPlay 源通道已关闭（{1}），自动重建次数已用完", [reason]))
+            return
+        }
+        antBMS.suppressCardAfterProjectionFailure(CWL("本机 CarPlay 源通道关闭"))
+        log(CWL("本机 CarPlay 源通道已关闭（{1}），立即重建完整 CarPlay 会话", [reason]))
+        restartCarPlay(reason: reason, forPerformance: true)
+    }
+
     @objc private func toggleReceiver() {
         if running || waitingForNetwork {
             AutoStartCoordinator.shared.recordManualStop()
@@ -3729,6 +3749,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             cancelZeehoStaleSessionRebuild()
             zeeho10930Unlocked = false
             zeeho10930UnlockedAt = nil
+            antBMS.resetCardProtectionSuppressionForManualStart()
         }
         if !restartingAutomatically {
             networkRestartCount = 0
@@ -7242,6 +7263,11 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.23（极核专版）"), [
+                    (CWL("BMS 内存"), CWL("AE4i 解码尺寸与输出尺寸一致时，BMS 卡片直接写入已解码 BGRA 帧，不再创建第二张 2048×968 帧；尺寸不一致时才回退 Metal 合成，系统内存警告时优先隐藏卡片")),
+                    (CWL("通道恢复"), CWL("监听本机 CarPlay 视频和事件通道；任一通道关闭时立即隐藏 BMS 并重建完整 CarPlay 源会话，不再只等待仪表端口超时")),
+                    (CWL("自动重启"), CWL("BMS 保护关闭后，自动 CarPlay 重建保持纯视频；只有用户再次手动启动投屏时才重新尝试 BMS 卡片"))
+                ]),
                 changelogSection(CWL("1.5.22（极核专版）"), [
                     (CWL("BMS 性能"), CWL("BMS 卡片改用 Metal/Core Image GPU 合成和 CVPixelBufferPool 缓冲复用，不再为每帧重建软件渲染器与 2048×968 BGRA 缓冲区")),
                     (CWL("稳定性"), CWL("BMS 开启时记录合成与 H.264 编码耗时；连续 3 帧超过 100 ms 或编码失败时自动隐藏 BMS 卡片并继续纯 CarPlay，BMS 数据仍保持读取")),

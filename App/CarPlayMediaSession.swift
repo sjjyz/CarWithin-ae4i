@@ -22,9 +22,11 @@ final class CarPlayMediaSession {
     private var cseq = 0
     private var videoPackets = 0
     private var videoBytes = 0
+    private var reportedSourceClosure = false
     var onLog: ((String) -> Void)?
     var onBrowserAudio: ((Int, AVAudioPCMBuffer, UInt64) -> Void)?
     var onVideo: ((Data, VideoCodec) -> Void)?
+    var onSourceChannelsClosed: ((String) -> Void)?
     init(queue: DispatchQueue, secret: SymmetricKey, peerAddress: String, audioEnabled: Bool, hevc: Bool) {
         self.queue = queue; self.secret = secret; self.peerAddress = peerAddress
         self.audioEnabled = audioEnabled; self.hevc = hevc
@@ -92,7 +94,10 @@ final class CarPlayMediaSession {
                             }
                         } catch { self.onLog?(CWL("视频数据被拒绝：{1}", [String(describing: error)])); throw error }
                     }
-                    connection.onClose = { [weak self] in self?.video = nil; self?.onLog?(CWL("视频通道已关闭")) }
+                    connection.onClose = { [weak self] in
+                        self?.video = nil
+                        self?.reportSourceClosure(CWL("视频通道已关闭"))
+                    }
                     connection.start()
                     self.recoverFirstVideoUnit(on: connection, attempt: 1)
                 }
@@ -142,11 +147,22 @@ final class CarPlayMediaSession {
                 try connection.send(cipher.encrypt(RTSPResponse().encoded(for: request)))
             }
         }
-        connection.onClose = { [weak self] in self?.event = nil; self?.eventCipher = nil; self?.onLog?(CWL("事件通道已关闭")) }
+        connection.onClose = { [weak self] in
+            self?.event = nil
+            self?.eventCipher = nil
+            self?.reportSourceClosure(CWL("事件通道已关闭"))
+        }
         connection.start()
         flushNightMode()
     }
     var hasEventChannel: Bool { event != nil && eventCipher != nil }
+
+    private func reportSourceClosure(_ message: String) {
+        onLog?(message)
+        guard !reportedSourceClosure else { return }
+        reportedSourceClosure = true
+        onSourceChannelsClosed?(message)
+    }
 
     func noteRouteChanged() {
         audio.values.forEach { $0.noteRouteChanged() }

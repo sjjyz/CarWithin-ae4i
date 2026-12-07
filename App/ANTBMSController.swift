@@ -56,7 +56,6 @@ final class ANTBMSController: NSObject {
         if active {
             beginBMSSessionIfNeeded()
         } else {
-            bmsOverlaySuppressedByProtection = false
             finishBMSSession()
         }
     }
@@ -75,6 +74,14 @@ final class ANTBMSController: NSObject {
                     [reason]))
         refreshBMS()
         reloadVisibleSettings()
+    }
+
+    /// Only a manual projection start retries a card hidden by source protection;
+    /// automatic CarPlay recovery must remain on the pure-video path.
+    func resetCardProtectionSuppressionForManualStart() {
+        guard bmsOverlaySuppressedByProtection else { return }
+        bmsOverlaySuppressedByProtection = false
+        refreshBMS()
     }
 
     private func page(_ title: String, _ build: @escaping () -> [SettingsSection]) -> SettingsPageController {
