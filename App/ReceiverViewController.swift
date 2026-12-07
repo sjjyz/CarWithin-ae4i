@@ -4216,8 +4216,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
               !zeehoStaleSessionRebuildScheduled else { return }
         zeehoStaleSessionRebuild?.cancel()
         zeehoStaleSessionRebuildScheduled = true
-        log(CWL("10922 已就绪但 10711/10710 未建立：3.5 秒后自动重建一次，请先不要停止投屏"))
-        updateZeehoStatus(CWL("等待仪表媒体端口，3.5 秒后自动重建一次"))
+        // 注意：「收到 CarPlay 首帧」只代表 iPhone→App 这条腿，不代表仪表已回连媒体端口。
+        // 首次投屏失败的根因是仪表尚未进入导航/投屏模式，此时真正起作用的是
+        // Zeeho62Legacy 的周期重发开始投屏通知；这里的整会话重建只作为 12 秒仍无端口的兜底。
+        log(CWL("10922 已就绪但 10711/10710 未建立：将周期重发开始投屏通知；若 12 秒后仍未回连则自动重建一次"))
+        updateZeehoStatus(CWL("等待仪表媒体端口，12 秒无回连将自动重建一次"))
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.running, !self.outputConnected else { return }
             self.zeehoStaleSessionRebuildScheduled = false
@@ -4225,7 +4228,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 reason: CWL("10922 已连接但 10711/10710 未建立，自动重建一次"))
         }
         zeehoStaleSessionRebuild = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: item)
     }
 
     private func cancelZeehoStaleSessionRebuild() {
@@ -4591,8 +4594,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             || message.contains(CWL("10710 已回连"))
             || message.contains(CWL("媒体协商完成"))
             || message.contains(CWL("正在投屏"))
-            || message.contains(CWL("收到 CarPlay 首帧"))
-            || message.contains(CWL("视频已送入本机显示层"))
         if armStaleRebuild || cancelStaleRebuild {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.outputMode.zeehoProfile != nil else { return }

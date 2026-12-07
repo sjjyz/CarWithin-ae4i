@@ -244,4 +244,22 @@ enum H264EncoderError: LocalizedError {
         case .invalidated: CWL("H.264 编码器已停止")
         }
     }
+
+    /// The OSStatus carried in associated values, if any.
+    /// 注意：不能用 `(error as NSError).code` 判断 —— Swift 枚举错误的 NSError code
+    /// 不携带 OSStatus（1.5.25 的 -12903 误判即由此而来）。
+    var osStatus: OSStatus? {
+        switch self {
+        case .create(let code), .prepare(let code), .encode(let code),
+             .compression(let code), .blockCopy(let code):
+            code
+        case .property(_, let code):
+            code
+        default:
+            nil
+        }
+    }
+
+    /// -12903：VideoToolbox 会话失效，多在前后台/画中画切换时出现，属暂态。
+    var isSessionInvalidation: Bool { osStatus == -12903 }
 }

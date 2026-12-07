@@ -374,8 +374,7 @@ enum Zeeho62Legacy {
                     // -12903 = VideoToolbox 会话失效，多在前后台/画中画切换时出现，
                     // 属暂态：重建编码器并请求关键帧即可恢复，不要因此隐藏 BMS 卡片；
                     // 只有连续多次失败才走保护降级。
-                    let nsError = error as NSError
-                    let transientSessionInvalidation = nsError.code == -12903
+                    let transientSessionInvalidation = (error as? H264EncoderError)?.isSessionInvalidation == true
                     if bmsOverlay != nil {
                         if transientSessionInvalidation {
                             transientEncodeFailures += 1
@@ -1015,7 +1014,46 @@ enum Zeeho62Legacy {
             try sendMirrorControl(socket, start: true, identifier: 6, timeout: 0.25)
             reverseControl = socket
             log("极核已发送开始投屏通知")
+            scheduleMirrorStartRetry(socket)
             condition.broadcast()
+        }
+
+        /// 首次投屏时仪表常尚未进入导航/投屏模式，此刻发出的开始投屏通知会被仪表忽略，
+        /// 仪表也就不会回连 10711/10710（这就是「首次投屏失败」的根因）。
+        /// 在不拆会话的前提下周期性重发通知：仪表一就绪即可回连媒体端口。
+        /// 之前只有 3.5 秒后的一次性整会话重建在充当重试，重建会额外拆掉本机 CarPlay 会话并黑屏约 4 秒。
+        /// 调用方必须已持有 condition 锁（startZeehoMirror 持锁调用）。
+        private func scheduleMirrorStartRetry(_ socket: TailingSocket) {
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "com.hanlin.ninebotpro.tailing.mirror-retry"))
+            let maxAttempts = 10
+            var attempts = 0
+            timer.schedule(deadline: .now() + 3, repeating: 3)
+            timer.setEventHandler { [weak self, weak socket] in
+                guard let self, let socket else { return }
+                self.condition.lock()
+                defer { self.condition.unlock() }
+                guard !self.closed, self.video == nil, self.reverseControl === socket else {
+                    timer.cancel()
+                    return
+                }
+                attempts += 1
+                guard attempts <= maxAttempts else {
+                    timer.cancel()
+                    self.log("仪表 30 秒内仍未回连媒体端口，停止重发开始投屏通知")
+                    return
+                }
+                do {
+                    try self.sendMirrorControl(socket, start: true, identifier: UInt32(20 + attempts), timeout: 0.25)
+                    self.log("仪表未回连媒体端口，重发开始投屏通知（第 \(attempts)/\(maxAttempts) 次）")
+                } catch {
+                    self.log("重发开始投屏通知失败：\(error.localizedDescription)")
+                    timer.cancel()
+                }
+            }
+            let stopped = closed
+            if !stopped { timers.append(timer) }
+            timer.resume()
+            if stopped { timer.cancel() }
         }
 
         private func sendMirrorControl(_ socket: TailingSocket, start: Bool, identifier: UInt32,

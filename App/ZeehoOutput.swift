@@ -493,7 +493,7 @@ final class ZeehoOutput {
                 encoder = nil
                 lastKeyframe = -.infinity
                 lock.withLock { encoded = nil }
-                if nsError.code == -12903 {
+                if (error as? H264EncoderError)?.isSessionInvalidation == true || nsError.code == -12903 {
                     logCodecFailure(CWL("编码器会话失效，已重建并请求关键帧"), error)
                     requestKeyframe()
                 } else {
