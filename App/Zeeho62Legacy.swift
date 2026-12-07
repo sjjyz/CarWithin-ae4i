@@ -1014,48 +1014,15 @@ enum Zeeho62Legacy {
             try sendMirrorControl(socket, start: true, identifier: 6, timeout: 0.25)
             reverseControl = socket
             log("极核已发送开始投屏通知")
-            scheduleMirrorStartRetry(socket)
+            // 注：实测（1.5.26，0/28 次成功）仪表会忽略同一 10922 连接上的重复开始通知，
+            // 只有全新连接上的第一发通知才被处理；重试必须走上层「重建仪表会话」路径。
             condition.broadcast()
         }
 
-        /// 首次投屏时仪表常尚未进入导航/投屏模式，此刻发出的开始投屏通知会被仪表忽略，
+        /// 发送 0x20590 开始/停止投屏控制消息。
+        /// 首次投屏时仪表常尚未进入导航/投屏模式，此刻发出的开始投屏通知会被忽略，
         /// 仪表也就不会回连 10711/10710（这就是「首次投屏失败」的根因）。
-        /// 在不拆会话的前提下周期性重发通知：仪表一就绪即可回连媒体端口。
-        /// 之前只有 3.5 秒后的一次性整会话重建在充当重试，重建会额外拆掉本机 CarPlay 会话并黑屏约 4 秒。
-        /// 调用方必须已持有 condition 锁（startZeehoMirror 持锁调用）。
-        private func scheduleMirrorStartRetry(_ socket: TailingSocket) {
-            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "com.hanlin.ninebotpro.tailing.mirror-retry"))
-            let maxAttempts = 10
-            var attempts = 0
-            timer.schedule(deadline: .now() + 3, repeating: 3)
-            timer.setEventHandler { [weak self, weak socket] in
-                guard let self, let socket else { return }
-                self.condition.lock()
-                defer { self.condition.unlock() }
-                guard !self.closed, self.video == nil, self.reverseControl === socket else {
-                    timer.cancel()
-                    return
-                }
-                attempts += 1
-                guard attempts <= maxAttempts else {
-                    timer.cancel()
-                    self.log("仪表 30 秒内仍未回连媒体端口，停止重发开始投屏通知")
-                    return
-                }
-                do {
-                    try self.sendMirrorControl(socket, start: true, identifier: UInt32(20 + attempts), timeout: 0.25)
-                    self.log("仪表未回连媒体端口，重发开始投屏通知（第 \(attempts)/\(maxAttempts) 次）")
-                } catch {
-                    self.log("重发开始投屏通知失败：\(error.localizedDescription)")
-                    timer.cancel()
-                }
-            }
-            let stopped = closed
-            if !stopped { timers.append(timer) }
-            timer.resume()
-            if stopped { timer.cancel() }
-        }
-
+        /// 重试必须由上层重建仪表会话（全新 10922 连接）完成，见 ReceiverViewController。
         private func sendMirrorControl(_ socket: TailingSocket, start: Bool, identifier: UInt32,
                                        timeout: TimeInterval) throws {
             let payload = try TailingProtocol.json(["control": start ? 1 : 0])

@@ -728,7 +728,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var zeeho10930Unlocked = false
     private var zeeho10930UnlockedAt: Date?
     private var zeehoStaleSessionRebuild: DispatchWorkItem?
-    private var zeehoStaleSessionRebuildAttempted = false
+    /// 仪表会话自动重建计数（每次用户发起投屏时清零；上限 3 次，间隔 4/8/12 秒）
+    private var zeehoStaleRebuildAttempts = 0
     private var zeehoStaleSessionRebuildScheduled = false
     private var zeehoDelayedRestart: DispatchWorkItem?
 
@@ -3775,9 +3776,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if !performingAutoStart {
             AutoStartPolicy.shared.noteManualStart()
         }
-        if !performingAutoStart && !restartingAutomatically {
-            zeehoStaleSessionRebuildAttempted = false
+        if !restartingAutomatically {
+            zeehoStaleRebuildAttempts = 0
             cancelZeehoStaleSessionRebuild()
+        }
+        if !performingAutoStart && !restartingAutomatically {
             zeeho10930Unlocked = false
             zeeho10930UnlockedAt = nil
             antBMS.resetCardProtectionSuppressionForManualStart()
@@ -4212,23 +4215,31 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     private func scheduleZeehoStaleSessionRebuild() {
         guard outputMode.zeehoProfile != nil, running, !outputConnected,
-              !zeehoStaleSessionRebuildAttempted,
               !zeehoStaleSessionRebuildScheduled else { return }
+        guard zeehoStaleRebuildAttempts < 3 else {
+            log(CWL("仪表 3 次自动重建仍未回连媒体端口：请确认仪表已进入导航/投屏模式，稍后手动重试"))
+            updateZeehoStatus(CWL("自动重建次数已用完，请手动重试投屏"))
+            return
+        }
         zeehoStaleSessionRebuild?.cancel()
         zeehoStaleSessionRebuildScheduled = true
-        // 注意：「收到 CarPlay 首帧」只代表 iPhone→App 这条腿，不代表仪表已回连媒体端口。
-        // 首次投屏失败的根因是仪表尚未进入导航/投屏模式，此时真正起作用的是
-        // Zeeho62Legacy 的周期重发开始投屏通知；这里的整会话重建只作为 12 秒仍无端口的兜底。
-        log(CWL("10922 已就绪但 10711/10710 未建立：将周期重发开始投屏通知；若 12 秒后仍未回连则自动重建一次"))
-        updateZeehoStatus(CWL("等待仪表媒体端口，12 秒无回连将自动重建一次"))
+        // 实测：仪表只响应全新 10922 连接上的第一发开始投屏通知（同一连接上的重发 0/28 次成功），
+        // 因此重试 = 重建仪表会话（先发停止通知再全新启动），间隔递增给仪表预热时间。
+        let attempt = zeehoStaleRebuildAttempts + 1
+        let delay = 4 + 4 * (attempt - 1)
+        log(CWL("10922 已就绪但 10711/10710 未建立：{1} 秒后自动重建仪表会话（第 {2}/3 次）",
+                [String(delay), String(attempt)]))
+        updateZeehoStatus(CWL("等待仪表媒体端口，{1} 秒后自动重建（第 {2}/3 次）",
+                              [String(delay), String(attempt)]))
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.running, !self.outputConnected else { return }
             self.zeehoStaleSessionRebuildScheduled = false
+            self.zeehoStaleRebuildAttempts += 1
             self.rebuildZeehoSessionAutomatically(
-                reason: CWL("10922 已连接但 10711/10710 未建立，自动重建一次"))
+                reason: CWL("10922 已连接但 10711/10710 未建立，自动重建第 {1}/3 次", [String(attempt)]))
         }
         zeehoStaleSessionRebuild = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + TimeInterval(delay), execute: item)
     }
 
     private func cancelZeehoStaleSessionRebuild() {
@@ -4239,8 +4250,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     private func rebuildZeehoSessionAutomatically(reason: String) {
         guard outputMode.zeehoProfile != nil, running, !outputConnected,
-              !zeehoStaleSessionRebuildAttempted else { return }
-        zeehoStaleSessionRebuildAttempted = true
+              zeehoStaleRebuildAttempts <= 3 else { return }
         cancelZeehoStaleSessionRebuild()
         log(CWL("自动恢复：") + reason)
         stop()
@@ -6565,7 +6575,7 @@ extension ReceiverViewController {
                 return
             }
             if startProjectionWhenReady {
-                self.zeehoStaleSessionRebuildAttempted = false
+                self.zeehoStaleRebuildAttempts = 0
                 self.startProjectionAfterBleWake()
             } else {
                 self.zeehoWakeStatus.text = CWL("BLE 唤醒成功，10930 已解锁；点主界面「启动投屏」。")
