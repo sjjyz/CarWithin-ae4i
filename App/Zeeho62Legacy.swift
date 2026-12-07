@@ -130,6 +130,7 @@ enum Zeeho62Legacy {
             private var performanceComposeMaximum = 0.0
             private var performanceEncodeMaximum = 0.0
             private var slowBMSFrames = 0
+            private var transientEncodeFailures = 0
             private var fresh = false
             private let origin = ProcessInfo.processInfo.systemUptime
             private var lastFrame = -Double.infinity
@@ -356,6 +357,7 @@ enum Zeeho62Legacy {
                     }
                     let frame = try result?.get()
                     if frame?.isKeyframe == true { lastKeyframe = now }
+                    transientEncodeFailures = 0
                     return frame
                 } catch H264EncoderError.frameDropped {
                     return nil
@@ -369,10 +371,23 @@ enum Zeeho62Legacy {
                     encoder = nil
                     lastKeyframe = -.infinity
                     lock.withLock { encoded = nil }
+                    // -12903 = VideoToolbox 会话失效，多在前后台/画中画切换时出现，
+                    // 属暂态：重建编码器并请求关键帧即可恢复，不要因此隐藏 BMS 卡片；
+                    // 只有连续多次失败才走保护降级。
+                    let nsError = error as NSError
+                    let transientSessionInvalidation = nsError.code == -12903
                     if bmsOverlay != nil {
-                        disableBMSCardForStability(
-                            CWL("H.264 编码失败（{1}）", [error.localizedDescription])
-                        )
+                        if transientSessionInvalidation {
+                            transientEncodeFailures += 1
+                        }
+                        if !transientSessionInvalidation || transientEncodeFailures >= 3 {
+                            disableBMSCardForStability(
+                                CWL("H.264 编码失败（{1}）", [error.localizedDescription])
+                            )
+                        } else {
+                            onLog(CWL("极核编码恢复：切换前后台/画中画导致编码器会话失效（{1}），已重建编码器并保留 BMS 卡片（第 {2}/3 次）", [error.localizedDescription, String(transientEncodeFailures)]))
+                            requestKeyframe()
+                        }
                     }
                     logCodecFailure("编码", error)
                     return nil

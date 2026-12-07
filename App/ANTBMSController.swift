@@ -44,6 +44,8 @@ final class ANTBMSController: NSObject {
     private let bmsLiveSummary = BMSLiveSummaryView()
     private var bmsDeviceList: [UUID] = []
     private var bmsOverlaySuppressedByProtection = false
+    private var cardProtectionRestoreTask: DispatchWorkItem?
+    private var cardProtectionRestoreGeneration: UUID?
 
     override init() {
         super.init()
@@ -67,18 +69,41 @@ final class ANTBMSController: NSObject {
 
     /// Keeps BMS telemetry running while removing the expensive video overlay.
     /// The overlay retries automatically on the next projection session.
-    func suppressCardAfterProjectionFailure(_ reason: String) {
+    /// When `autoRestoreAfter` is set the card comes back automatically after the
+    /// given delay unless suppression was cleared earlier (e.g. manual start) —
+    /// used for transient triggers like system memory warnings during PiP switches.
+    func suppressCardAfterProjectionFailure(_ reason: String, autoRestoreAfter seconds: TimeInterval? = nil) {
         guard bmsEnabledSwitch.isOn, !bmsOverlaySuppressedByProtection else { return }
         bmsOverlaySuppressedByProtection = true
         onLog?(CWL("BMS 卡片已由投屏保护自动隐藏：{1}。BMS 数据仍在读取；下次投屏会重新尝试卡片。",
                     [reason]))
         refreshBMS()
         reloadVisibleSettings()
+        if let seconds {
+            cardProtectionRestoreTask?.cancel()
+            let generation = UUID()
+            cardProtectionRestoreGeneration = generation
+            let task = DispatchWorkItem { [weak self] in
+                guard let self,
+                      self.bmsOverlaySuppressedByProtection,
+                      self.cardProtectionRestoreGeneration == generation else { return }
+                self.cardProtectionRestoreGeneration = nil
+                self.bmsOverlaySuppressedByProtection = false
+                self.onLog?(CWL("触发条件已过去，自动恢复 BMS 卡片"))
+                self.refreshBMS()
+                self.reloadVisibleSettings()
+            }
+            cardProtectionRestoreTask = task
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: task)
+        }
     }
 
     /// Only a manual projection start retries a card hidden by source protection;
     /// automatic CarPlay recovery must remain on the pure-video path.
     func resetCardProtectionSuppressionForManualStart() {
+        cardProtectionRestoreTask?.cancel()
+        cardProtectionRestoreTask = nil
+        cardProtectionRestoreGeneration = nil
         guard bmsOverlaySuppressedByProtection else { return }
         bmsOverlaySuppressedByProtection = false
         refreshBMS()

@@ -1567,8 +1567,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         guard running else { return }
-        log(CWL("系统内存警告：优先保护 CarPlay，隐藏 BMS 卡片"))
-        antBMS.suppressCardAfterProjectionFailure(CWL("系统内存警告"))
+        log(CWL("系统内存警告：优先保护 CarPlay，隐藏 BMS 卡片（15 秒后自动恢复）"))
+        antBMS.suppressCardAfterProjectionFailure(CWL("系统内存警告"), autoRestoreAfter: 15)
     }
     /// Sends the wanted day/night state; the receiver keeps it for the next session too.
     private func applyAppearance() {
@@ -4591,6 +4591,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             || message.contains(CWL("10710 已回连"))
             || message.contains(CWL("媒体协商完成"))
             || message.contains(CWL("正在投屏"))
+            || message.contains(CWL("收到 CarPlay 首帧"))
+            || message.contains(CWL("视频已送入本机显示层"))
         if armStaleRebuild || cancelStaleRebuild {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.outputMode.zeehoProfile != nil else { return }
