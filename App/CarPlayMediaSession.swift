@@ -123,11 +123,14 @@ final class CarPlayMediaSession {
     }
 
     private func recoverFirstVideoUnit(on connection: MediaTCPConnection, attempt: Int) {
-        queue.asyncAfter(deadline: .now() + (attempt == 1 ? 2 : 3)) { [weak self, weak connection] in
+        // 首帧等待：0.8s / 2.7s / 5.5s 三次关键帧请求（原 2s / 5s 两次）。
+        // 针对重连后「媒体协商通过但 10 秒内没有首帧」的黑屏窗口，更早、更密集地要帧。
+        let delay: TimeInterval = attempt == 1 ? 0.8 : (attempt == 2 ? 1.9 : 2.8)
+        queue.asyncAfter(deadline: .now() + delay) { [weak self, weak connection] in
             guard let self, let connection, self.video === connection, self.videoPackets == 0 else { return }
             let sent = self.requestKeyFrame()
             self.onLog?(CWL("等待首帧：视频 TCP 已读 {1} 字节，第 {2} 次关键帧请求{3}", [String(describing: self.videoBytes), String(describing: attempt), String(describing: sent ? CWL("已发送") : CWL("未发送"))]))
-            if attempt < 2 { self.recoverFirstVideoUnit(on: connection, attempt: attempt + 1) }
+            if attempt < 3 { self.recoverFirstVideoUnit(on: connection, attempt: attempt + 1) }
         }
     }
     private func acceptEvent(_ connection: MediaTCPConnection) {

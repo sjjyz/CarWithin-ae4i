@@ -157,6 +157,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var lightLevel = 0
     private var restartingAutomatically = false
     private var pendingRestartReason: String?
+    /// 音频中断窗口内挂起的本机 CarPlay 源重建任务；stop() 时取消。
+    private var interruptionRebuildWork: DispatchWorkItem?
     private let appearanceControl = ChoiceMenu(items: ReceiverConfiguration.Appearance.allCases.map(\.title))
     private let secureBrowserURLLabel = UILabel()
     private let secureBrowserCopyButton = UIButton(type: .system)
@@ -3682,7 +3684,36 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             return
         }
         antBMS.suppressCardAfterProjectionFailure(CWL("本机 CarPlay 源通道关闭"))
+        // 音频中断（来电、Siri 等）期间 iOS 会主动关闭本机 CarPlay 视频通道。
+        // 若此时立即 stop+重启，会把仪表会话也拆掉，中断结束后要花 30 秒以上才能恢复出画
+        // （2026-12-07 实测：中断 → -12911/-12912 → 全量重建 → 仪表 10922 会话关闭）。
+        // 处于中断恢复窗口时先等中断结束（最多约 12 秒），再走原有重建路径。
+        if keepAliveSwitch.isOn, keepAlive.isRunning, keepAlive.isInInterruptionRecoveryWindow() {
+            scheduleRebuildAfterInterruption(reason: reason)
+            return
+        }
         log(CWL("本机 CarPlay 源通道已关闭（{1}），立即重建完整 CarPlay 会话", [reason]))
+        restartCarPlay(reason: reason, forPerformance: true)
+    }
+
+    private func scheduleRebuildAfterInterruption(reason: String, attempt: Int = 0) {
+        if attempt == 0 {
+            guard interruptionRebuildWork == nil else { return }
+            log(CWL("本机 CarPlay 源通道已关闭（{1}），处于音频中断窗口，等中断结束后再重建", [reason]))
+        }
+        if keepAlive.isInInterruptionRecoveryWindow(), attempt < 6 {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.interruptionRebuildWork = nil
+                self.scheduleRebuildAfterInterruption(reason: reason, attempt: attempt + 1)
+            }
+            interruptionRebuildWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+            return
+        }
+        interruptionRebuildWork = nil
+        guard running, modeControl.selectedSegmentIndex == 1, !restartingAutomatically else { return }
+        log(CWL("音频中断窗口结束，重建本机 CarPlay 会话（{1}）", [reason]))
         restartCarPlay(reason: reason, forPerformance: true)
     }
 
@@ -4102,6 +4133,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         updateAirPlayStatus(CWL("等待启动 CarPlay。"))
         updateCarLifeStatus(CWL("等待启动 CarPlay。"))
         running = false
+        interruptionRebuildWork?.cancel(); interruptionRebuildWork = nil
         rebuildModelMenu()
         sessionHasVehicleButton = false
         screenAdaptation?.cancel(); screenAdaptation = nil

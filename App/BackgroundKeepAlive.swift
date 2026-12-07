@@ -24,10 +24,23 @@ final class BackgroundKeepAlive: @unchecked Sendable {
     private var restarts = 0
     private var isInterrupted = false
     private var interruptedSince: TimeInterval?
+    /// 最近一次音频中断事件（开始或结束）的系统 uptime；用于「中断恢复窗口」判断。
+    private var lastInterruptionAt: TimeInterval?
     private var interruptionTask: UIBackgroundTaskIdentifier = .invalid
 
     var isRunning: Bool { stateLock.withLock { runningFlag } }
     var onLog: ((String) -> Void)?
+
+    /// 音频中断恢复窗口：中断进行中，或中断刚结束 10 秒内。
+    /// 此期间 iOS 可能主动关闭/重开本机 CarPlay 视频通道，调用方应推迟会话级重建，
+    /// 等窗口结束后再重建，避免在中断期间拆掉仪表会话（2026-12-07 实测 30 秒级黑屏的根因）。
+    func isInInterruptionRecoveryWindow() -> Bool {
+        queue.sync {
+            if isInterrupted { return true }
+            guard let last = lastInterruptionAt else { return false }
+            return ProcessInfo.processInfo.systemUptime - last < 10
+        }
+    }
 
     private static let lock = NSLock()
     private static var holding = false
@@ -93,11 +106,13 @@ final class BackgroundKeepAlive: @unchecked Sendable {
                     case .began:
                         self.isInterrupted = true
                         self.interruptedSince = ProcessInfo.processInfo.systemUptime
+                        self.lastInterruptionAt = self.interruptedSince
                         self.beginInterruptionBridge(reason: CWL("音频中断"))
                         self.log(CWL("后台保持暂停：系统音频中断开始（已申请后台过渡保护）"))
                     case .ended:
                         self.isInterrupted = false
                         self.interruptedSince = nil
+                        self.lastInterruptionAt = ProcessInfo.processInfo.systemUptime
                         // Resume whether or not iOS sets shouldResume: staying silent means being suspended.
                         self.revive(reason: CWL("音频中断结束"))
                         if self.player?.isPlaying != true {
@@ -157,6 +172,7 @@ final class BackgroundKeepAlive: @unchecked Sendable {
         generation = UUID()
         isInterrupted = false
         interruptedSince = nil
+        lastInterruptionAt = nil
         watchdog?.cancel(); watchdog = nil
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
@@ -249,7 +265,8 @@ final class BackgroundKeepAlive: @unchecked Sendable {
             endInterruptionBridge()
             return true
         } catch {
-            if reason == nil { log(CWL("后台保持开启失败：{1}", [error.localizedDescription])) }
+            // 首启时系统会话可能正忙（常见 -50），startOnQueue 会自动重试一次，明确告知避免误判。
+            if reason == nil { log(CWL("后台保持开启失败：{1}（0.3 秒后自动重试一次）", [error.localizedDescription])) }
             return false
         }
     }
