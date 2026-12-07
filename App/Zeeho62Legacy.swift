@@ -455,16 +455,14 @@ enum Zeeho62Legacy {
                 let x = bmsConfiguration.position.isAtRight
                     ? bounds.maxX - margin - drawWidth
                     : bounds.minX + margin
-                let top = bmsConfiguration.position.isAtTop
-                    ? bounds.maxY - margin
-                    : bounds.minY + margin + drawHeight
-                context.saveGState()
-                // CVPixelBuffer rows start at the top; convert to top-left drawing.
-                context.translateBy(x: 0, y: bounds.height)
-                context.scaleBy(x: 1, y: -1)
+                // A raw bitmap context is bottom-left origin (y-up), which already
+                // matches the buffer's visual orientation (row 0 = top): draw the
+                // card upright in that space. Flipping here double-flips the card.
+                let drawY = bmsConfiguration.position.isAtTop
+                    ? bounds.maxY - margin - drawHeight
+                    : bounds.minY + margin
                 context.interpolationQuality = .medium
-                context.draw(overlay, in: CGRect(x: x, y: bounds.height - top, width: drawWidth, height: drawHeight))
-                context.restoreGState()
+                context.draw(overlay, in: CGRect(x: x, y: drawY, width: drawWidth, height: drawHeight))
                 return true
             }
 
