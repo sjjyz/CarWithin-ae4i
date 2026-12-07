@@ -9,7 +9,50 @@ final class BMSOverlayPresenter {
     private var cachedImage: CGImage?
     private var cachedConfiguration: ANTBMSCardConfiguration?
     private var constraints: [NSLayoutConstraint] = []
+    private var chartStore: BMSPowerChartCard.Store?
+    private var chartTicker: DispatchSourceTimer?
     var onImage: ((CGImage?, ANTBMSCardConfiguration) -> Void)?
+
+    /// 切换卡片模式：nil = 原文本卡片；非 nil = 功率曲线卡片
+    func setChartMode(_ enabled: Bool) {
+        if enabled {
+            if chartStore == nil { chartStore = BMSPowerChartCard.Store() }
+            startChartTicker()
+        } else {
+            chartStore = nil
+            stopChartTicker()
+        }
+        cachedImage = nil
+        imageView.isHidden = true
+        onImage?(nil, cachedConfiguration ?? ANTBMSCardConfiguration())
+    }
+
+    private func startChartTicker() {
+        guard chartTicker == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + BMSPowerChartCard.updateInterval,
+                       repeating: BMSPowerChartCard.updateInterval)
+        timer.setEventHandler { [weak self] in self?.tickChart() }
+        timer.resume()
+        chartTicker = timer
+    }
+
+    private func stopChartTicker() {
+        chartTicker?.cancel()
+        chartTicker = nil
+    }
+
+    /// 0.5 秒节流重绘：即使没有新读数，窗口也随时间滚动
+    private func tickChart() {
+        guard let store = chartStore, !imageView.isHidden, let configuration = cachedConfiguration else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard store.shouldRender(at: now) else { return }
+        cachedImage = store.render(asOf: now, background: configuration.background)
+        if let cachedImage {
+            imageView.image = UIImage(cgImage: cachedImage)
+            onImage?(cachedImage, configuration)
+        }
+    }
 
     func attach(to surface: UIView) {
         imageView.isUserInteractionEnabled = false
@@ -28,7 +71,20 @@ final class BMSOverlayPresenter {
             let wasVisible = !imageView.isHidden
             imageView.isHidden = true
             cachedText = nil; cachedImage = nil; cachedConfiguration = nil
+            chartStore?.clear()
             if wasVisible { onImage?(nil, configuration) }
+            return
+        }
+        cachedConfiguration = configuration
+        if chartStore != nil {
+            if let reading {
+                chartStore?.record(reading.power, at: ProcessInfo.processInfo.systemUptime)
+            }
+            if imageView.isHidden || cachedImage == nil, let surface = imageView.superview {
+                layout(on: surface, configuration: configuration, lineCount: 2, chart: true)
+            }
+            imageView.isHidden = false
+            tickChart()
             return
         }
         let text: String
@@ -61,7 +117,7 @@ final class BMSOverlayPresenter {
                alarm: reading.hasAlarm, background: configuration.background)
     }
 
-    private func layout(on surface: UIView, configuration: ANTBMSCardConfiguration, lineCount: Int) {
+    private func layout(on surface: UIView, configuration: ANTBMSCardConfiguration, lineCount: Int, chart: Bool = false) {
         NSLayoutConstraint.deactivate(constraints)
         constraints = [
             configuration.position.isAtRight
@@ -69,7 +125,7 @@ final class BMSOverlayPresenter {
                 : imageView.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 6),
             imageView.widthAnchor.constraint(equalTo: surface.widthAnchor, multiplier: CGFloat(configuration.size.widthFraction)),
             imageView.heightAnchor.constraint(equalTo: imageView.widthAnchor,
-                multiplier: CGFloat(lineCount == 1 ? 72 : 122) / 640),
+                multiplier: CGFloat(chart ? 150 : (lineCount == 1 ? 72 : 122)) / 640),
             configuration.position.isAtTop
                 ? imageView.topAnchor.constraint(equalTo: surface.topAnchor, constant: 6)
                 : imageView.bottomAnchor.constraint(equalTo: surface.bottomAnchor, constant: -6)

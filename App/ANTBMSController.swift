@@ -32,6 +32,7 @@ final class ANTBMSController: NSObject {
     private let bmsClient = ANTBMSClient()
     private let bmsOverlay = BMSOverlayPresenter()
     private let bmsEnabledSwitch = UISwitch()
+    private let bmsChartSwitch = UISwitch()
     private let bmsPosition = ChoiceMenu(items: ANTBMSCardConfiguration.Position.allCases.map(\.title))
     private let bmsCardSize = ChoiceMenu(items: ANTBMSCardConfiguration.Size.allCases.map(\.title))
     private let bmsCardBackground = ChoiceMenu(items: ANTBMSCardConfiguration.Background.allCases.map(\.title))
@@ -125,6 +126,9 @@ final class ANTBMSController: NSObject {
     private func configureBMS() {
         bmsEnabledSwitch.isOn = UserDefaults.standard.bool(forKey: "antBMSEnabled")
         bmsEnabledSwitch.addTarget(self, action: #selector(bmsSettingsChanged), for: .valueChanged)
+        bmsChartSwitch.isOn = BMSPowerChartCard.isEnabled
+        bmsChartSwitch.addTarget(self, action: #selector(bmsChartModeChanged), for: .valueChanged)
+        bmsOverlay.setChartMode(BMSPowerChartCard.isEnabled)
         bmsPosition.addTarget(self, action: #selector(bmsCardAppearanceChanged), for: .valueChanged)
         bmsCardBackground.addTarget(self, action: #selector(bmsCardAppearanceChanged), for: .valueChanged)
         bmsCardConfiguration = ANTBMSCardConfiguration(
@@ -158,6 +162,12 @@ final class ANTBMSController: NSObject {
         bmsClient.onLog = { [weak self] message in self?.onLog?("BMS：" + message) }
         bmsClient.onChange = { [weak self] in self?.refreshBMS() }
         if bmsEnabledSwitch.isOn { bmsClient.start() }
+        refreshBMS()
+    }
+
+    @objc private func bmsChartModeChanged() {
+        BMSPowerChartCard.isEnabled = bmsChartSwitch.isOn
+        bmsOverlay.setChartMode(bmsChartSwitch.isOn)
         refreshBMS()
     }
 
@@ -268,6 +278,7 @@ final class ANTBMSController: NSObject {
             ]),
             SettingsSection("实时电池", footer: "只显示最近 5 秒内的有效数据，断开后自动清空旧值。", [.view(self.bmsLiveSummary)]),
             SettingsSection("显示与记录", [
+                .control("仪表卡片功率曲线", self.bmsChartSwitch),
                 .page(CWL("板型与支持范围"), icon: ("cpu", .systemBlue), detail: { [unowned self] in
                     self.bmsClient.selectedFamily.title
                 }) { [unowned self] in self.bmsFamilyPage() },
