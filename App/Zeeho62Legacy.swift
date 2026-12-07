@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import CoreImage
 import Foundation
+import Metal
 import VideoToolbox
 
 // Original CarWithin v1.0.3 6.2-inch stack, isolated from SE+ adaptations.
@@ -30,12 +31,14 @@ enum Zeeho62Legacy {
                    testLabel: String? = nil, intro: Bool = false, introAudio: Bool = true,
                    onState: @escaping (String) -> Void,
                    onLog: @escaping (String) -> Void, onFrameSent: (() -> Void)? = nil,
+                   onBMSFallback: ((String) -> Void)? = nil,
                    requestKeyframe: @escaping () -> Void) {
             stop()
             let next = Session(queue: queue, localAddress: localAddress, targetAddress: targetAddress, phone: phone,
                                testPattern: testPattern, testLabel: testLabel, intro: intro,
                                introAudio: introAudio,
                                onState: onState, onLog: onLog, onFrameSent: onFrameSent,
+                               onBMSFallback: onBMSFallback,
                                requestKeyframe: requestKeyframe)
             session = next
             queue.sync { next.setBMSOverlay(bmsImage, configuration: bmsConfiguration) }
@@ -83,15 +86,47 @@ enum Zeeho62Legacy {
             private var introStartedAt = ProcessInfo.processInfo.systemUptime
             private let testCanvas = TestPatternCanvas()
             private let onFrameSent: (() -> Void)?
+            private let onBMSFallback: ((String) -> Void)?
             private var bmsOverlay: CIImage?
             private var bmsConfiguration = ANTBMSCardConfiguration()
+            private var bmsFallbackTriggered = false
+            private var compositionPool: CVPixelBufferPool?
+            private var compositionPoolWidth = 0
+            private var compositionPoolHeight = 0
 
             func setBMSOverlay(_ image: CGImage?, configuration: ANTBMSCardConfiguration) {
+                guard !bmsFallbackTriggered else {
+                    bmsOverlay = nil
+                    bmsConfiguration = configuration
+                    return
+                }
+                let wasShowingBMS = bmsOverlay != nil
                 bmsOverlay = image.map { CIImage(cgImage: $0) }
                 bmsConfiguration = configuration
+                if image != nil, !wasShowingBMS {
+                    performanceWindowStarted = ProcessInfo.processInfo.systemUptime
+                    performanceFrames = 0
+                    performanceComposeTotal = 0
+                    performanceEncodeTotal = 0
+                    performanceComposeMaximum = 0
+                    performanceEncodeMaximum = 0
+                    slowBMSFrames = 0
+                }
             }
 
-            private lazy var compositor = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+            private lazy var compositor: CIContext = {
+                if let device = MTLCreateSystemDefaultDevice() {
+                    return CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
+                }
+                return CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+            }()
+            private var performanceWindowStarted = ProcessInfo.processInfo.systemUptime
+            private var performanceFrames = 0
+            private var performanceComposeTotal = 0.0
+            private var performanceEncodeTotal = 0.0
+            private var performanceComposeMaximum = 0.0
+            private var performanceEncodeMaximum = 0.0
+            private var slowBMSFrames = 0
             private var fresh = false
             private let origin = ProcessInfo.processInfo.systemUptime
             private var lastFrame = -Double.infinity
@@ -107,6 +142,7 @@ enum Zeeho62Legacy {
                  testPattern: Bool = false, testLabel: String? = nil, intro: Bool = false, introAudio: Bool = true,
                  onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
                  onFrameSent: (() -> Void)? = nil,
+                 onBMSFallback: ((String) -> Void)? = nil,
                  requestKeyframe: @escaping () -> Void) {
                 self.queue = queue
                 self.testPattern = testPattern
@@ -114,6 +150,7 @@ enum Zeeho62Legacy {
                 self.intro = intro
                 self.introAudio = introAudio
                 self.onFrameSent = onFrameSent
+                self.onBMSFallback = onBMSFallback
                 self.connection = TailingConnection(localIP: localAddress, targetIP: targetAddress,
                     profile: .zeeho62, phone: phone, log: onLog)
                 self.onState = onState
@@ -298,9 +335,18 @@ enum Zeeho62Legacy {
                         lastKeyframe = -.infinity
                     }
                     guard let encoder else { return nil }
-                    try encoder.encode(try fittedImage(image), presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000),
+                    let hadBMSOverlay = bmsOverlay != nil
+                    let composeStarted = ProcessInfo.processInfo.systemUptime
+                    let fitted = try fittedImage(image)
+                    let composeDuration = ProcessInfo.processInfo.systemUptime - composeStarted
+                    let encodeStarted = ProcessInfo.processInfo.systemUptime
+                    try encoder.encode(fitted, presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000),
                                        forceKeyframe: forceKeyframe || lastKeyframe == -.infinity)
                     encoder.complete()
+                    let encodeDuration = ProcessInfo.processInfo.systemUptime - encodeStarted
+                    if hadBMSOverlay {
+                        recordBMSPerformance(compose: composeDuration, encode: encodeDuration)
+                    }
                     let result = lock.withLock {
                         defer { encoded = nil }
                         return encoded
@@ -320,6 +366,11 @@ enum Zeeho62Legacy {
                     encoder = nil
                     lastKeyframe = -.infinity
                     lock.withLock { encoded = nil }
+                    if bmsOverlay != nil {
+                        disableBMSCardForStability(
+                            CWL("H.264 编码失败（{1}）", [error.localizedDescription])
+                        )
+                    }
                     logCodecFailure("编码", error)
                     return nil
                 }
@@ -328,21 +379,108 @@ enum Zeeho62Legacy {
             private func fittedImage(_ image: CVPixelBuffer) throws -> CVPixelBuffer {
                 let width = connection.outputDimensions.width, height = connection.outputDimensions.height
                 if bmsOverlay == nil, CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height { return image }
-                var buffer: CVPixelBuffer?
-                let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
-                                                 [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
-                guard status == kCVReturnSuccess, let buffer else { throw ConfigurationError("无法分配极核缩放画面（\(status)）") }
+                let buffer = try nextCompositionBuffer(width: width, height: height)
                 let source = CIImage(cvPixelBuffer: image)
-                let scale = min(CGFloat(width) / source.extent.width, CGFloat(height) / source.extent.height)
-                let scaled = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                let positioned = scaled.transformed(by: CGAffineTransform(
-                    translationX: (CGFloat(width) - scaled.extent.width) / 2,
-                    y: (CGFloat(height) - scaled.extent.height) / 2))
                 let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-                compositor.render(BMSVideoCompositor.composite(bmsOverlay, configuration: bmsConfiguration,
-                              over: positioned.composited(over: CIImage(color: .black)).cropped(to: bounds), in: bounds),
-                                  to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+                let canvas: CIImage
+                if CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height {
+                    canvas = source.cropped(to: bounds)
+                } else {
+                    let scale = min(CGFloat(width) / source.extent.width, CGFloat(height) / source.extent.height)
+                    let scaled = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                    let positioned = scaled.transformed(by: CGAffineTransform(
+                        translationX: (CGFloat(width) - scaled.extent.width) / 2,
+                        y: (CGFloat(height) - scaled.extent.height) / 2))
+                    canvas = positioned.composited(over: CIImage(color: .black)).cropped(to: bounds)
+                }
+                let composited = BMSVideoCompositor.composite(
+                    bmsOverlay,
+                    configuration: bmsConfiguration,
+                    over: canvas,
+                    in: bounds
+                )
+                compositor.render(composited, to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
                 return buffer
+            }
+
+            private func nextCompositionBuffer(width: Int, height: Int) throws -> CVPixelBuffer {
+                if compositionPool == nil || compositionPoolWidth != width || compositionPoolHeight != height {
+                    compositionPool = nil
+                    compositionPoolWidth = width
+                    compositionPoolHeight = height
+                    let attributes: [CFString: Any] = [
+                        kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+                        kCVPixelBufferWidthKey: width,
+                        kCVPixelBufferHeightKey: height,
+                        kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+                        kCVPixelBufferMetalCompatibilityKey: true,
+                        kCVPixelBufferPoolMinimumBufferCountKey: 4
+                    ]
+                    var pool: CVPixelBufferPool?
+                    let status = CVPixelBufferPoolCreate(
+                        kCFAllocatorDefault,
+                        nil,
+                        attributes as CFDictionary,
+                        &pool
+                    )
+                    guard status == kCVReturnSuccess, let pool else {
+                        throw ConfigurationError(CWL("无法创建极核 BMS 画面缓冲池（{1}）", [String(status)]))
+                    }
+                    compositionPool = pool
+                }
+                guard let compositionPool else {
+                    throw ConfigurationError(CWL("极核 BMS 画面缓冲池不可用"))
+                }
+                var buffer: CVPixelBuffer?
+                let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, compositionPool, &buffer)
+                guard status == kCVReturnSuccess, let buffer else {
+                    throw ConfigurationError(CWL("无法从缓冲池取得极核 BMS 画面（{1}）", [String(status)]))
+                }
+                return buffer
+            }
+
+            private func recordBMSPerformance(compose: TimeInterval, encode: TimeInterval) {
+                let now = ProcessInfo.processInfo.systemUptime
+                performanceFrames += 1
+                performanceComposeTotal += compose
+                performanceEncodeTotal += encode
+                performanceComposeMaximum = max(performanceComposeMaximum, compose)
+                performanceEncodeMaximum = max(performanceEncodeMaximum, encode)
+                if compose + encode >= 0.10 {
+                    slowBMSFrames += 1
+                } else {
+                    slowBMSFrames = 0
+                }
+                if slowBMSFrames >= 3, bmsOverlay != nil {
+                    disableBMSCardForStability(CWL("连续 3 帧合成与编码超过 100 ms"))
+                }
+                let elapsed = now - performanceWindowStarted
+                guard elapsed >= 5, performanceFrames > 0 else { return }
+                onLog(String(format: CWL("极核 BMS 性能：%d 帧 · 合成 %.1f/%.1f ms · 编码 %.1f/%.1f ms（平均/最大）· 热状态 %d · 低电量 %d"),
+                    performanceFrames,
+                    performanceComposeTotal * 1000 / Double(performanceFrames),
+                    performanceComposeMaximum * 1000,
+                    performanceEncodeTotal * 1000 / Double(performanceFrames),
+                    performanceEncodeMaximum * 1000,
+                    ProcessInfo.processInfo.thermalState.rawValue,
+                    ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0))
+                performanceWindowStarted = now
+                performanceFrames = 0
+                performanceComposeTotal = 0
+                performanceEncodeTotal = 0
+                performanceComposeMaximum = 0
+                performanceEncodeMaximum = 0
+            }
+
+            private func disableBMSCardForStability(_ reason: String) {
+                guard bmsOverlay != nil, !bmsFallbackTriggered else { return }
+                bmsFallbackTriggered = true
+                bmsOverlay = nil
+                compositionPool = nil
+                slowBMSFrames = 0
+                onLog(CWL("极核 BMS 保护：{1}；已自动隐藏 BMS 卡片并继续纯 CarPlay 画面", [reason]))
+                onBMSFallback?(reason)
+                requestKeyframe()
             }
 
             private func logCodecFailure(_ stage: String, _ error: Error) {

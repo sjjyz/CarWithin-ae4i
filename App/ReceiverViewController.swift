@@ -1164,6 +1164,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         antBMS.onImage = { [weak self] image, configuration in
             self?.receiver.setBMSOverlay(image, configuration: configuration)
         }
+        receiver.onBMSFallback = { [weak self] reason in
+            self?.antBMS.suppressCardAfterProjectionFailure(reason)
+        }
         antBMS.attach(to: videoSurface)
         videoSurface.onLog = { [weak self] in self?.log($0) }
         videoSurface.onKeyframeNeeded = { [weak self] reason in
@@ -7239,6 +7242,11 @@ extension ReceiverViewController {
     fileprivate func changelogPage() -> SettingsPageController {
         page(CWL("改版记录")) { [unowned self] in
             [
+                changelogSection(CWL("1.5.22（极核专版）"), [
+                    (CWL("BMS 性能"), CWL("BMS 卡片改用 Metal/Core Image GPU 合成和 CVPixelBufferPool 缓冲复用，不再为每帧重建软件渲染器与 2048×968 BGRA 缓冲区")),
+                    (CWL("稳定性"), CWL("BMS 开启时记录合成与 H.264 编码耗时；连续 3 帧超过 100 ms 或编码失败时自动隐藏 BMS 卡片并继续纯 CarPlay，BMS 数据仍保持读取")),
+                    (CWL("诊断"), CWL("BMS 投屏每 5 秒汇总平均/最大合成和编码耗时，并记录热状态与低电量模式；自动降级时写入明确原因，便于区分 BMS、热降频和 Wi-Fi 问题"))
+                ]),
                 changelogSection(CWL("1.5.21（极核专版）"), [
                     (CWL("音频定版"), CWL("实测确认「仅语音 · 无 102」最适合 AE4i Pro+：CarPlay 只走视频，声音由官方 App 的车机多媒体或手机/蓝牙独立播放；该档标记为推荐，其余三档保留为实验")),
                     (CWL("连接修复"), CWL("把「发送仪表数据 / 仪表连接超时」归为传输中断，不再误判成无首帧并切换媒体组合；10922 已连但媒体端口未建立时提示 3.5 秒后自动重建，请先不要手动停止")),

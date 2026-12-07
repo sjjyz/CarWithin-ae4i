@@ -102,6 +102,7 @@ final class NativeReceiver {
     var onAirPlayReady: ((UUID) -> Void)?
     var onVideoOutputState: ((String) -> Void)?
     var onFailure: (() -> Void)?
+    var onBMSFallback: ((String) -> Void)?
 
     /// BMS updates are serialized with output startup; CoreGraphics images are
     /// immutable and reused by the instrument encoder until the next update.
@@ -160,6 +161,9 @@ final class NativeReceiver {
                         onState: { [weak self] in self?.onZeehoState?($0) },
                         onLog: { [weak self] in self?.log($0) },
                         onFrameSent: testFrame,
+                        onBMSFallback: { [weak self] reason in
+                            DispatchQueue.main.async { self?.onBMSFallback?(reason) }
+                        },
                         requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "极核 6.2 寸解码恢复") })
                 } else {
                     self.zeeho.start(localAddress: configuration.address,

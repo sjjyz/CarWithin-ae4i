@@ -43,6 +43,7 @@ final class ANTBMSController: NSObject {
     private let bmsDetails = StatusLabel()
     private let bmsLiveSummary = BMSLiveSummaryView()
     private var bmsDeviceList: [UUID] = []
+    private var bmsOverlaySuppressedByProtection = false
 
     override init() {
         super.init()
@@ -52,12 +53,28 @@ final class ANTBMSController: NSObject {
     /// Called for all receiver modes, including sending local CarPlay to an iPad.
     func setReceiving(_ active: Bool) {
         receiving = active
-        if active { beginBMSSessionIfNeeded() } else { finishBMSSession() }
+        if active {
+            beginBMSSessionIfNeeded()
+        } else {
+            bmsOverlaySuppressedByProtection = false
+            finishBMSSession()
+        }
     }
 
     func attach(to surface: UIView) {
         bmsOverlay.attach(to: surface)
         refreshBMS()
+    }
+
+    /// Keeps BMS telemetry running while removing the expensive video overlay.
+    /// The overlay retries automatically on the next projection session.
+    func suppressCardAfterProjectionFailure(_ reason: String) {
+        guard bmsEnabledSwitch.isOn, !bmsOverlaySuppressedByProtection else { return }
+        bmsOverlaySuppressedByProtection = true
+        onLog?(CWL("BMS 卡片已由投屏保护自动隐藏：{1}。BMS 数据仍在读取；下次投屏会重新尝试卡片。",
+                    [reason]))
+        refreshBMS()
+        reloadVisibleSettings()
     }
 
     private func page(_ title: String, _ build: @escaping () -> [SettingsSection]) -> SettingsPageController {
@@ -169,7 +186,11 @@ final class ANTBMSController: NSObject {
         }
         bmsSessionStatus.text = bmsStatisticsText(bmsSession)
         refreshLiveBMSRecord()
-        bmsStatus.text = bmsEnabledSwitch.isOn ? bmsClient.status : "BMS 显示已关闭"
+        if bmsOverlaySuppressedByProtection {
+            bmsStatus.text = CWL("BMS 数据仍在读取；本次投屏已隐藏卡片，下次投屏会重新尝试。")
+        } else {
+            bmsStatus.text = bmsEnabledSwitch.isOn ? bmsClient.status : "BMS 显示已关闭"
+        }
         bmsLiveSummary.update(reading)
         if let reading {
             let card = ANTBMSCardConfiguration.Field.allCases.map { $0.title + " " + $0.text(reading) }.joined(separator: " · ")
@@ -190,7 +211,8 @@ final class ANTBMSController: NSObject {
         } else {
             bmsDetails.text = "电量 -- · 电压 -- · 电流 -- · 功率 --\n等待所选板型的有效实时数据。"
         }
-        bmsOverlay.update(enabled: bmsEnabledSwitch.isOn, reading: reading, status: bmsClient.status,
+        bmsOverlay.update(enabled: bmsEnabledSwitch.isOn && !bmsOverlaySuppressedByProtection,
+                          reading: reading, status: bmsClient.status,
                           configuration: bmsCardConfiguration)
         bmsCardPreview.update(reading: reading, configuration: bmsCardConfiguration,
                              aspectRatio: aspectRatio, family: bmsClient.selectedFamily)
