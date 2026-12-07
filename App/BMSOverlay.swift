@@ -78,7 +78,9 @@ final class BMSOverlayPresenter {
         cachedConfiguration = configuration
         if chartStore != nil {
             if let reading {
-                chartStore?.record(reading.power, at: ProcessInfo.processInfo.systemUptime)
+                chartStore?.record(reading.power,
+                                   state: BMSPowerChartCard.stateLabel(reading.stateCode),
+                                   at: ProcessInfo.processInfo.systemUptime)
             }
             if imageView.isHidden || cachedImage == nil, let surface = imageView.superview {
                 layout(on: surface, configuration: configuration, lineCount: 2, chart: true)
